@@ -1,0 +1,29 @@
+name: Exact Counter receipt source validation
+on:
+  push:
+    branches: [codex/validate-counter-receipt-20261203]
+permissions:
+  contents: read
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 3daa725b441cc53f6a826263dffb00f4b476d820
+      - name: Verify exact source commit
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "3daa725b441cc53f6a826263dffb00f4b476d820"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: node --test src/wallet-session.test.js src/counter-receipt-binding.test.js
+      - run: npm run build
