@@ -1,0 +1,135 @@
+name: Exact Counter submission outcome source validation
+on:
+  push:
+    branches: [codex/validate-counter-submission-20261205]
+permissions:
+  contents: read
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 391398a1ce5538a7897479dcc506daa940f2364c
+      - name: Verify exact source commit
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "391398a1ce5538a7897479dcc506daa940f2364c"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: node --test src/wallet-session.test.js src/counter-submission-uncertainty.test.js
+      - run: npm run build
+      - name: Preserve manifests and disclose existing dependency findings
+        shell: bash
+        run: |
+          git fetch origin b7566bc2504952d8c15487c713bedfeda5c9d6fc --depth=1
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import {readFileSync} from 'node:fs';
+          import {execFileSync,spawnSync} from 'node:child_process';
+          for(const p of ['package.json','package-lock.json']) assert.equal(execFileSync('git',['hash-object','--path='+p,p]).toString().trim(),execFileSync('git',['rev-parse','b7566bc2504952d8c15487c713bedfeda5c9d6fc:'+p]).toString().trim());
+          const q=spawnSync(process.platform==='win32'?'npm.cmd':'npm',['audit','--omit=dev','--json'],{encoding:'utf8',shell:process.platform==='win32'});
+          assert.ok(q.status===0||q.status===1,q.stderr);
+          const audit=JSON.parse(q.stdout);
+          assert.ok(!audit.error&&audit.metadata?.vulnerabilities);
+          console.log('EXISTING_DEPENDENCY_AUDIT '+JSON.stringify({commandExit:q.status,vulnerabilities:audit.metadata.vulnerabilities}));
+          JS
+      - name: Original submission boundary regressions with final tests
+        shell: bash
+        run: |
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import {readFileSync,writeFileSync} from 'node:fs';
+          import {execFileSync,spawnSync} from 'node:child_process';
+          const p='src/counter-chain.js';
+          const test='src/counter-submission-uncertainty.test.js';
+          const git=(...a)=>execFileSync('git',a).toString().trim();
+          const fixed=readFileSync(p);
+          const testBlob=git('hash-object','--path='+test,test);
+          try {
+            writeFileSync(p,execFileSync('git',['show','b7566bc2504952d8c15487c713bedfeda5c9d6fc:'+p]));
+            const q=spawnSync(process.execPath,['--test',test],{encoding:'utf8'});
+            console.log(q.stdout+q.stderr);
+            assert.equal(q.status,1);
+            for(const marker of ['# tests 10','# pass 4','# fail 6','# skipped 0']) assert.ok(q.stdout.includes(marker),marker);
+            console.log('NODE_ORIGINAL_BINDING '+JSON.stringify({testBlob,sourceBlob:git('hash-object','--path='+p,p),tests:10,passed:4,failed:6}));
+          } finally { writeFileSync(p,fixed); }
+          assert.equal(git('hash-object','--path='+test,test),testBlob);
+          assert.equal(git('hash-object','--path='+p,p),'21b2e2717aac573917c3b4118f953bc33308ca65');
+          JS
+      - name: Actual browser submission regressions and original comparison
+        if: runner.os == 'Linux'
+        env:
+          BASE_SHA: b7566bc2504952d8c15487c713bedfeda5c9d6fc
+        shell: bash
+        run: |
+          python3 <<'PY'
+          """Linux实际页面复演；工具异常单独失败，原版业务失败不得掺入夹具错误。"""
+          import json
+          import os
+          import subprocess
+          import time
+          import urllib.request
+          from pathlib import Path
+          root=Path.cwd()
+          paths=['src/App.jsx','src/counter-chain.js']
+          fixed={p:(root/p).read_bytes() for p in paths}
+          test='tests/browser/counter-submission-uncertainty.mjs'
+          base=os.environ['BASE_SHA']
+          cli=['npx','--yes','--package','@playwright/cli@0.1.25','playwright-cli','-s=counter-submission-ci']
+          server=subprocess.Popen(['node','node_modules/vite/bin/vite.js','--host','127.0.0.1','--port','5188','--strictPort'],stdout=open('/tmp/counter-submission-vite.log','w'),stderr=subprocess.STDOUT)
+
+          def call(*args):
+              q=subprocess.run(args,capture_output=True,text=True,timeout=150)
+              assert q.returncode==0,(q.stdout+q.stderr)[-3000:]
+              return q.stdout
+
+          def close():
+              subprocess.run([*cli,'close'],capture_output=True,timeout=30)
+
+          def replay(kind):
+              call(*cli,'open','about:blank','--browser','chrome')
+              try:
+                  raw=call(*cli,'run-code','--filename',test)
+                  assert '### Result\n' in raw,raw[-2000:]
+                  report=json.JSONDecoder().raw_decode(raw.split('### Result\n',1)[1].lstrip())[0]
+                  assert report['total']==6 and len(report['results'])==6 and report['fixtureOnly']
+                  assert not any(row.get('error') for row in report['results']),report
+                  if kind=='FIXED':assert report['passed'] and report['failed']==[],report
+                  else:assert not report['passed'] and report['failed']==['missing','malformed','transport'],report
+                  result=dict(total=6,passed=6-len(report['failed']),failed=report['failed'],fixtureErrors=0,fixtureOnly=True,results=report['results'],blobs={p:call('git','hash-object','--path='+p,p).strip() for p in [*paths,test]})
+                  print('BROWSER_'+kind+' '+json.dumps(result),flush=True)
+              finally:
+                  close()
+
+          try:
+              ready=False
+              for _ in range(120):
+                  assert server.poll() is None,'Vite exited'
+                  try:
+                      with urllib.request.urlopen('http://127.0.0.1:5188/',timeout=1) as response:ready=response.status==200
+                      if ready:break
+                  except OSError:pass
+                  time.sleep(.25)
+              assert ready,'Vite not ready'
+              replay('FIXED')
+              for p in paths:(root/p).write_bytes(subprocess.check_output(['git','show',base+':'+p]))
+              replay('ORIGINAL')
+          finally:
+              for p,data in fixed.items():(root/p).write_bytes(data)
+              close()
+              server.terminate()
+              try:server.wait(timeout=10)
+              except subprocess.TimeoutExpired:
+                  server.kill()
+                  server.wait()
+          call('git','diff','--exit-code','--',*paths,test)
+          PY
