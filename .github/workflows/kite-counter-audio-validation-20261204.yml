@@ -1,0 +1,54 @@
+name: Exact Counter audio lifecycle source validation
+on:
+  push:
+    branches: [codex/validate-counter-audio-20261204]
+permissions:
+  contents: read
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: d7ba6e3b4464dbb41c59b034a43b47e39af3b23f
+      - name: Verify exact source commit
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "d7ba6e3b4464dbb41c59b034a43b47e39af3b23f"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: node --test src/wallet-session.test.js src/utils/audioFeedback.test.js
+      - run: npm run build
+      - name: Verify original lifecycle failures with final tests
+        shell: bash
+        run: |
+          git fetch --no-tags --depth=1 origin b7566bc2504952d8c15487c713bedfeda5c9d6fc
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import { execFileSync, spawnSync } from 'node:child_process';
+          import { readFileSync, writeFileSync } from 'node:fs';
+          const path = 'src/utils/audioFeedback.ts';
+          const test = 'src/utils/audioFeedback.test.js';
+          const git = (...args) => execFileSync('git', args).toString().trim();
+          const fixed = readFileSync(path);
+          const testBlob = git('hash-object', '--path=' + test, test);
+          assert.equal(git('rev-parse', 'HEAD'), 'd7ba6e3b4464dbb41c59b034a43b47e39af3b23f');
+          writeFileSync(path, execFileSync('git', ['show', 'b7566bc2504952d8c15487c713bedfeda5c9d6fc:' + path]));
+          console.log('Original audio blob: ' + git('hash-object', '--path=' + path, path));
+          const q = spawnSync(process.execPath, ['--test', test], { encoding: 'utf8' });
+          console.log(q.stdout + q.stderr);
+          assert.equal(q.status, 1);
+          for (const marker of ['# tests 6', '# pass 2', '# fail 4']) assert.ok(q.stdout.includes(marker), marker);
+          assert.equal(git('hash-object', '--path=' + test, test), testBlob);
+          writeFileSync(path, fixed);
+          assert.equal(git('hash-object', '--path=' + path, path), '537de8cfb20017bcc2b59e9ef681ea79c21090e2');
+          console.log('Original audio regressions verified:4 failures/2 passing controls; final input restored');
+          NODE
