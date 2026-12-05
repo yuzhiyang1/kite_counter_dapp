@@ -1,0 +1,138 @@
+name: Exact Counter theme preference source validation
+on:
+  push:
+    branches: [codex/validate-counter-theme-20261205]
+permissions:
+  contents: read
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: e865ad927af10ff4f2c1cf4d5899853fa25938a6
+          persist-credentials: false
+      - name: Verify exact source commit
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "e865ad927af10ff4f2c1cf4d5899853fa25938a6"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: node --test src/wallet-session.test.js
+      - run: npm run build
+      - name: Preserve manifests and disclose existing dependency findings
+        shell: bash
+        run: |
+          git fetch origin b7566bc2504952d8c15487c713bedfeda5c9d6fc --depth=1
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import {execFileSync,spawnSync} from 'node:child_process';
+          for(const p of ['package.json','package-lock.json']) assert.equal(execFileSync('git',['hash-object','--path='+p,p]).toString().trim(),execFileSync('git',['rev-parse','b7566bc2504952d8c15487c713bedfeda5c9d6fc:'+p]).toString().trim());
+          const q=spawnSync(process.platform==='win32'?'npm.cmd':'npm',['audit','--omit=dev','--json'],{encoding:'utf8',shell:process.platform==='win32'});
+          assert.ok(q.status===0||q.status===1,q.stderr);
+          const audit=JSON.parse(q.stdout);
+          assert.ok(!audit.error&&audit.metadata?.vulnerabilities);
+          console.log('EXISTING_DEPENDENCY_AUDIT '+JSON.stringify({commandExit:q.status,vulnerabilities:audit.metadata.vulnerabilities}));
+          JS
+      - name: Actual theme browser regressions and original comparison
+        if: runner.os == 'Linux'
+        env:
+          BASE_SHA: b7566bc2504952d8c15487c713bedfeda5c9d6fc
+        shell: bash
+        run: |
+          python3 <<'PY'
+          """真实React复制组件：原版/修复用同一13项断言，保持原锁不变。"""
+          import json
+          import os
+          import socket
+          import subprocess
+          import time
+          import urllib.request
+          from pathlib import Path
+
+          root = Path.cwd()
+          base = os.environ['BASE_SHA']
+          components = ['src/components/ThemeToggle.tsx']
+          sources = components
+          fixtures = ['tests/browser/theme-sync.mjs', 'tests/browser/theme-sync-fixture.html', 'tests/browser/theme-sync-fixture.jsx']
+          original_failures = ['default-dark', 'restored-dark', 'restored-light', 'restored-auto-dark', 'restored-auto-light', 'auto-media-change', 'leave-auto', 'invalid-stored', 'storage-get-denied', 'storage-set-denied', 'no-media-api']
+          cli = ['npx', '--yes', '--package', '@playwright/cli@0.1.25', 'playwright-cli', '-s=counter-theme-ci']
+
+          def call(*args):
+              q = subprocess.run(args, capture_output=True, text=True, encoding='utf-8', timeout=180)
+              assert q.returncode == 0 and '### Error' not in q.stdout, (q.stdout + q.stderr)[-2000:]
+              return q.stdout
+
+          blobs = lambda paths: {p: call('git', 'hash-object', '--path=' + p, p).strip() for p in paths}
+          fixture_blobs = blobs(fixtures)
+          fixed = {p: (root / p).read_bytes() for p in components}
+          fixed_blobs = blobs(sources)
+          with socket.socket() as probe:
+              probe.bind(('127.0.0.1', 5199))
+          server_log = open('/tmp/counter-theme.log', 'w')
+          server = subprocess.Popen(['node', 'node_modules/vite/bin/vite.js', '--host', '127.0.0.1', '--port', '5199', '--strictPort'], stdout=server_log, stderr=subprocess.STDOUT)
+
+          def close():
+              q = subprocess.run([*cli, 'close'], capture_output=True, timeout=30)
+              assert q.returncode == 0
+
+          def replay(phase):
+              call(*cli, 'open', 'about:blank', '--browser', 'chrome')
+              try:
+                  raw = call(*cli, 'run-code', '--filename', fixtures[0])
+                  assert '### Result\n' in raw
+                  result = json.JSONDecoder().raw_decode(raw.split('### Result\n', 1)[1].lstrip())[0]
+                  assert result['total'] == len(result['results']) == 15 and result['fixtureErrors'] == 0
+                  assert result['fixtureOnly'] and not result['componentMountedByApp'] and not result['realPaymentOrRPCClaimed']
+                  assert result['passed'] == (15 if phase == 'FIXED' else 4)
+                  assert result['failed'] == ([] if phase == 'FIXED' else original_failures)
+                  assert not any(row.get('fixtureError') for row in result['results'])
+                  assert blobs(fixtures) == fixture_blobs
+                  result.update(phase=phase, sourceBlobs=blobs(sources), fixtureBlobs=fixture_blobs)
+                  print('THEME_BROWSER_' + phase + ' ' + json.dumps(result), flush=True)
+              finally:
+                  close()
+
+          try:
+              ready = False
+              for _ in range(120):
+                  assert server.poll() is None
+                  try:
+                      with urllib.request.urlopen('http://127.0.0.1:5199', timeout=1) as response:
+                          ready = response.status == 200
+                      if ready:
+                          break
+                  except OSError:
+                      pass
+                  time.sleep(.25)
+              assert ready
+              replay('FIXED')
+              for path in components:
+                  original = subprocess.check_output(['git', 'show', base + ':' + path])
+                  assert b'localStorage.getItem' in original
+                  (root / path).write_bytes(original)
+              replay('ORIGINAL')
+          finally:
+              for path, data in fixed.items():
+                  (root / path).write_bytes(data)
+              try:
+                  close()
+              finally:
+                  server.terminate()
+                  try:
+                      server.wait(timeout=10)
+                  except subprocess.TimeoutExpired:
+                      server.kill()
+                      server.wait()
+                  server_log.close()
+          assert blobs(sources) == fixed_blobs and blobs(fixtures) == fixture_blobs
+          call('git', 'diff', '--exit-code', '--', *sources, *fixtures)
+          PY
