@@ -1,0 +1,108 @@
+name: Exact Counter wallet RPC result validation
+on:
+  push:
+    branches: [codex/verify-counter-wallet-rpc-20261205]
+permissions:
+  contents: read
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: b256616ee49bd1e9327f4b34d3529cf7b9e887f7
+          persist-credentials: false
+      - name: Verify exact source commit
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "b256616ee49bd1e9327f4b34d3529cf7b9e887f7"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: node --test src/wallet-session.test.js
+      - run: npm run build
+      - name: Preserve manifests and disclose existing dependency findings
+        shell: bash
+        run: |
+          git fetch origin b7566bc2504952d8c15487c713bedfeda5c9d6fc --depth=1
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import {execFileSync,spawnSync} from 'node:child_process';
+          for(const p of ['package.json','package-lock.json']) assert.equal(execFileSync('git',['hash-object','--path='+p,p]).toString().trim(),execFileSync('git',['rev-parse','b7566bc2504952d8c15487c713bedfeda5c9d6fc:'+p]).toString().trim());
+          const q=spawnSync(process.platform==='win32'?'npm.cmd':'npm',['audit','--omit=dev','--json'],{encoding:'utf8',shell:process.platform==='win32'});
+          assert.ok(q.status===0||q.status===1,q.stderr);
+          const audit=JSON.parse(q.stdout);
+          assert.ok(!audit.error&&audit.metadata?.vulnerabilities);
+          console.log('EXISTING_DEPENDENCY_AUDIT '+JSON.stringify({commandExit:q.status,vulnerabilities:audit.metadata.vulnerabilities}));
+          JS
+      - name: Actual RPC shape regressions and original comparison
+        env:
+          BASE_SHA: b7566bc2504952d8c15487c713bedfeda5c9d6fc
+        shell: bash
+        run: |
+          python3 <<'PY'
+          """真实RPC导出函数及提交入口回放：同一七方法，原版六断言失败/一控制。"""
+          import json
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          base = os.environ['BASE_SHA']
+          source = Path('src/wallet-session.js')
+          fixture = Path('src/wallet-session-rpc.test.js')
+          fixed = source.read_bytes()
+          final_tests = fixture.read_bytes()
+          expected_names = re.findall(r"^test\('([^']+)'",fixture.read_text(encoding='utf-8'),re.M)
+          assert len(expected_names) == 7
+
+
+          def git(*args): return subprocess.check_output(['git',*args],text=True).strip()
+          def blob(path): return git('hash-object','--path='+str(path),str(path))
+
+
+          def regression(phase):
+              q = subprocess.run(['node','--test',str(fixture)],capture_output=True,text=True,encoding='utf-8')
+              raw = q.stdout+q.stderr
+              print(raw,flush=True)
+              counts = {key:int(re.findall(r'(?m)^# '+key+r' (\d+)\s*$',raw)[0]) for key in ['tests','pass','fail','skipped']}
+              failed = re.findall(r'^not ok \d+ - (.+)$',raw,re.M)
+              executed = re.findall(r'^(?:not )?ok \d+ - (.+)$',raw,re.M)
+              assert executed == expected_names and len(failed) == counts['fail']
+              assert counts == dict(tests=7,**{'pass':1 if phase=='ORIGINAL' else 7},fail=6 if phase=='ORIGINAL' else 0,skipped=0)
+              assert q.returncode == (1 if phase=='ORIGINAL' else 0)
+              if phase == 'ORIGINAL':
+                  assert len(re.findall(r"code: 'ERR_ASSERTION'",raw)) == 6, '运行时故障不能替代业务断言反例'
+              return dict(phase=phase,commandExit=q.returncode,counts=counts,failedNames=failed,executedNames=executed,
+                  sourceBlob=blob(source),fixtureBlob=blob(fixture),counterChainBlob=blob(Path('src/counter-chain.js')),
+                  fixtureOnly=True,browserClaimed=False,realPaymentOrRPCClaimed=False)
+
+
+          head = git('rev-parse','HEAD')
+          fixed_blob,fixture_blob = blob(source),blob(fixture)
+          subprocess.run(['git','fetch','origin',base,'--depth=1'],check=True)
+          fixed_result = regression('FIXED')
+          try:
+              source.write_bytes(subprocess.check_output(['git','show',base+':'+str(source)]))
+              original = regression('ORIGINAL')
+              assert original['sourceBlob'] == git('rev-parse',base+':'+str(source)) != fixed_blob
+          finally:
+              source.write_bytes(fixed)
+          restored = regression('FIXED_REPLAY')
+          assert blob(source) == fixed_blob and blob(fixture) == fixture_blob and fixture.read_bytes() == final_tests
+          assert git('rev-parse','HEAD') == head
+          assert subprocess.run(['git','diff','--exit-code','--',str(source),str(fixture),'package.json','package-lock.json']).returncode == 0
+          result = dict(source=head,node=subprocess.check_output(['node','--version'],text=True).strip(),
+              phases=dict(FIXED=fixed_result,ORIGINAL=original,FIXED_REPLAY=restored),
+              originalSourceBlob=original['sourceBlob'],counterChainBlob=restored['counterChainBlob'],
+              tests=7,passed=7,failed=0,skipped=0,sameFinalFixture=True,restored=True,
+              browserClaimed=False,realPaymentOrRPCClaimed=False)
+          print('COUNTER_RPC_SHAPES '+json.dumps(result),flush=True)
+          PY
