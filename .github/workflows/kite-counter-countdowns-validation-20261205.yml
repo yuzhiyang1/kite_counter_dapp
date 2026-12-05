@@ -1,0 +1,145 @@
+name: Exact Counter countdown components source validation
+on:
+  push:
+    branches: [codex/validate-counter-countdowns-20261205]
+permissions:
+  contents: read
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: f8dd9e3f79fa600537631d1b9e527c6731263cc7
+          persist-credentials: false
+      - name: Verify exact source commit
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "f8dd9e3f79fa600537631d1b9e527c6731263cc7"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: node --test src/wallet-session.test.js
+      - run: npm run build
+      - name: Preserve manifests and disclose existing dependency findings
+        shell: bash
+        run: |
+          git fetch origin b7566bc2504952d8c15487c713bedfeda5c9d6fc --depth=1
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import {execFileSync,spawnSync} from 'node:child_process';
+          for(const p of ['package.json','package-lock.json']) assert.equal(execFileSync('git',['hash-object','--path='+p,p]).toString().trim(),execFileSync('git',['rev-parse','b7566bc2504952d8c15487c713bedfeda5c9d6fc:'+p]).toString().trim());
+          const q=spawnSync(process.platform==='win32'?'npm.cmd':'npm',['audit','--omit=dev','--json'],{encoding:'utf8',shell:process.platform==='win32'});
+          assert.ok(q.status===0||q.status===1,q.stderr);
+          const audit=JSON.parse(q.stdout);
+          assert.ok(!audit.error&&audit.metadata?.vulnerabilities);
+          console.log('EXISTING_DEPENDENCY_AUDIT '+JSON.stringify({commandExit:q.status,vulnerabilities:audit.metadata.vulnerabilities}));
+          JS
+      - name: Actual countdown browser suites and original comparisons
+        if: runner.os == 'Linux'
+        env:
+          BASE_SHA: b7566bc2504952d8c15487c713bedfeda5c9d6fc
+        shell: bash
+        run: |
+          python3 <<'PY'
+          """Linux真实React组件双suite；每套独立绑定原版/修复源码和同一fixture。"""
+          import json
+          import os
+          import subprocess
+          import time
+          import urllib.request
+          from pathlib import Path
+
+          root = Path.cwd()
+          base = os.environ['BASE_SHA']
+          suites = [
+              {'key': 'AUTO', 'path': 'src/components/AutoRefreshTimer.tsx', 'stem': 'refresh-timer', 'port': 5194, 'total': 11,
+               'failed': ['exact-deadline', 'strict-once', 'callback-change', 'interval-change', 'late-callback', 'default-interval', 'invalid-interval'],
+               'strictCases': ['strict-once']},
+              {'key': 'SESSION', 'path': 'src/components/counter/SessionExpiryCountdown.tsx', 'stem': 'session-expiry', 'port': 5195, 'total': 14,
+               'failed': ['strict-expire-once', 'strict-warn-once', 'duration-reset', 'callback-deadline', 'delayed-expiry', 'warning-threshold-crossing', 'zero-duration', 'invalid-duration', 'expired-rerender'],
+               'strictCases': ['strict-expire-once', 'strict-warn-once']},
+          ]
+
+
+          def call(*args):
+              q = subprocess.run(args, capture_output=True, text=True, timeout=150)
+              assert q.returncode == 0, (q.stdout + q.stderr)[-2500:]
+              return q.stdout
+
+
+          for suite in suites:
+              path = suite['path']
+              fixed = (root / path).read_bytes()
+              test = 'tests/browser/' + suite['stem'] + '.mjs'
+              fixtures = [test, 'tests/browser/' + suite['stem'] + '-fixture.html', 'tests/browser/' + suite['stem'] + '-fixture.jsx']
+              cli = ['npx', '--yes', '--package', '@playwright/cli@0.1.25', 'playwright-cli', '-s=counter-countdowns-ci-' + suite['key'].lower()]
+              fixture_blobs = {p: call('git', 'hash-object', '--path=' + p, p).strip() for p in fixtures}
+              server_log = open('/tmp/counter-countdowns-' + suite['key'].lower() + '.log', 'w')
+              server = subprocess.Popen(['node', 'node_modules/vite/bin/vite.js', '--host', '127.0.0.1', '--port', str(suite['port']), '--strictPort'], stdout=server_log, stderr=subprocess.STDOUT)
+
+              def close():
+                  q = subprocess.run([*cli, 'close'], capture_output=True, timeout=30)
+                  assert q.returncode == 0
+
+              def replay(phase):
+                  call(*cli, 'open', 'about:blank', '--browser', 'chrome')
+                  try:
+                      raw = call(*cli, 'run-code', '--filename', test)
+                      assert '### Result\n' in raw, raw[-1800:]
+                      report = json.JSONDecoder().raw_decode(raw.split('### Result\n', 1)[1].lstrip())[0]
+                      assert report['total'] == len(report['results']) == suite['total'] and report['fixtureOnly']
+                      assert not any(row.get('fixtureError') for row in report['results']), report
+                      if phase == 'FIXED':
+                          assert report['passed'] and not report['failed'], report
+                      else:
+                          assert not report['passed'] and report['failed'] == suite['failed'], report
+                          for name in suite['strictCases']:
+                              calls = next(row for row in report['results'] if row['name'] == name)['calls']
+                              assert len(calls) == 2 and calls[0]['time'] == calls[1]['time'], (name, calls)
+                      assert {p: call('git', 'hash-object', '--path=' + p, p).strip() for p in fixtures} == fixture_blobs
+                      result = {'suite': suite['key'], 'total': suite['total'], 'passed': suite['total'] - len(report['failed']), 'failed': report['failed'], 'fixtureErrors': 0, 'fixtureOnly': True, 'results': report['results'], 'sourceBlob': call('git', 'hash-object', '--path=' + path, path).strip(), 'fixtureBlobs': fixture_blobs}
+                      print('COUNTDOWN_BROWSER_' + suite['key'] + '_' + phase + ' ' + json.dumps(result), flush=True)
+                  finally:
+                      close()
+
+              try:
+                  ready = False
+                  for _ in range(120):
+                      assert server.poll() is None, 'Vite exited'
+                      try:
+                          with urllib.request.urlopen('http://127.0.0.1:' + str(suite['port']) + '/', timeout=1) as reply:
+                              ready = reply.status == 200
+                          if ready:
+                              break
+                      except OSError:
+                          pass
+                      time.sleep(.25)
+                  assert ready, 'Vite not ready'
+                  replay('FIXED')
+                  (root / path).write_bytes(subprocess.check_output(['git', 'show', base + ':' + path]))
+                  replay('ORIGINAL')
+              finally:
+                  (root / path).write_bytes(fixed)
+                  try:
+                      close()
+                  finally:
+                      if server.poll() is None:
+                          server.terminate()
+                      try:
+                          server.wait(timeout=10)
+                      except subprocess.TimeoutExpired:
+                          server.kill()
+                          server.wait()
+                      server_log.close()
+              call('git', 'diff', '--exit-code', '--', path, *fixtures)
+
+          call('git', 'diff', '--exit-code', '--', *(suite['path'] for suite in suites), 'tests/browser')
+          PY
