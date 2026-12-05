@@ -1,0 +1,227 @@
+name: Exact combined RPC health and badge source validation
+on:
+  push:
+    branches: [codex/validate-counter-health-badge-20261205]
+permissions:
+  contents: read
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: fe2c64c633fa94e19bf9a22cd6004b234e205973
+          persist-credentials: false
+      - name: Verify exact source commit
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "fe2c64c633fa94e19bf9a22cd6004b234e205973"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: node --test src/wallet-session.test.js
+      - run: npm run build
+      - name: Preserve manifests and disclose existing dependency findings
+        shell: bash
+        run: |
+          git fetch origin b7566bc2504952d8c15487c713bedfeda5c9d6fc --depth=1
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import {execFileSync,spawnSync} from 'node:child_process';
+          for(const p of ['package.json','package-lock.json']) assert.equal(execFileSync('git',['hash-object','--path='+p,p]).toString().trim(),execFileSync('git',['rev-parse','b7566bc2504952d8c15487c713bedfeda5c9d6fc:'+p]).toString().trim());
+          const q=spawnSync(process.platform==='win32'?'npm.cmd':'npm',['audit','--omit=dev','--json'],{encoding:'utf8',shell:process.platform==='win32'});
+          assert.ok(q.status===0||q.status===1,q.stderr);
+          const audit=JSON.parse(q.stdout);
+          assert.ok(!audit.error&&audit.metadata?.vulnerabilities);
+          console.log('EXISTING_DEPENDENCY_AUDIT '+JSON.stringify({commandExit:q.status,vulnerabilities:audit.metadata.vulnerabilities}));
+          JS
+      - name: Actual Hook browser regressions and original comparison
+        if: runner.os == 'Linux'
+        env:
+          BASE_SHA: b7566bc2504952d8c15487c713bedfeda5c9d6fc
+        shell: bash
+        run: |
+          python3 <<'PY'
+          """Linux精确源真实Hook回放，旧源码和最终测试绑定分别记录。"""
+          import json
+          import os
+          import subprocess
+          import time
+          import urllib.request
+          from pathlib import Path
+
+          root = Path.cwd()
+          path = 'src/hooks/useNetworkHealthIndicator.ts'
+          fixed = (root / path).read_bytes()
+          test = 'tests/browser/network-health.mjs'
+          fixtures = [test, 'tests/browser/network-health-fixture.html', 'tests/browser/network-health-fixture.jsx']
+          base = os.environ['BASE_SHA']
+          cli = ['npx', '--yes', '--package', '@playwright/cli@0.1.25', 'playwright-cli', '-s=counter-health-ci']
+          server_log = open('/tmp/counter-health-vite.log', 'w')
+          server = subprocess.Popen(['node', 'node_modules/vite/bin/vite.js', '--host', '127.0.0.1', '--port', '5193', '--strictPort'], stdout=server_log, stderr=subprocess.STDOUT)
+
+          def call(*args):
+              q = subprocess.run(args, capture_output=True, text=True, timeout=150)
+              assert q.returncode == 0, (q.stdout + q.stderr)[-2800:]
+              return q.stdout
+
+          def close():
+              q = subprocess.run([*cli, 'close'], capture_output=True, timeout=30)
+              assert q.returncode == 0
+
+          fixture_blobs = {p: call('git', 'hash-object', '--path=' + p, p).strip() for p in fixtures}
+
+          def replay(kind):
+              call(*cli, 'open', 'about:blank', '--browser', 'chrome')
+              try:
+                  raw = call(*cli, 'run-code', '--filename', test)
+                  assert '### Result\n' in raw, raw[-2000:]
+                  report = json.JSONDecoder().raw_decode(raw.split('### Result\n', 1)[1].lstrip())[0]
+                  assert report['total'] == len(report['results']) == 11 and report['fixtureOnly']
+                  assert not any(row.get('fixtureError') for row in report['results']), report
+                  if kind == 'FIXED':
+                      assert report['passed'] and not report['failed'], report
+                  else:
+                      assert not report['passed'] and report['failed'] == ['unobserved', 'responsive', 'http-error', 'rpc-error', 'malformed', 'degraded', 'timeout', 'endpoint-change', 'overlap'], report
+                  assert {p: call('git', 'hash-object', '--path=' + p, p).strip() for p in fixtures} == fixture_blobs
+                  result = {'total': 11, 'passed': 11 - len(report['failed']), 'failed': report['failed'], 'fixtureErrors': 0, 'fixtureOnly': True, 'results': report['results'], 'sourceBlob': call('git', 'hash-object', '--path=' + path, path).strip(), 'fixtureBlobs': fixture_blobs}
+                  print('HEALTH_BROWSER_' + kind + ' ' + json.dumps(result), flush=True)
+              finally:
+                  close()
+
+          try:
+              ready = False
+              for _ in range(120):
+                  assert server.poll() is None, 'Vite exited'
+                  try:
+                      with urllib.request.urlopen('http://127.0.0.1:5193/', timeout=1) as response:
+                          ready = response.status == 200
+                      if ready:
+                          break
+                  except OSError:
+                      pass
+                  time.sleep(.25)
+              assert ready, 'Vite not ready'
+              replay('FIXED')
+              (root / path).write_bytes(subprocess.check_output(['git', 'show', base + ':' + path]))
+              replay('ORIGINAL')
+          finally:
+              (root / path).write_bytes(fixed)
+              try:
+                  close()
+              finally:
+                  server.terminate()
+                  try:
+                      server.wait(timeout=10)
+                  except subprocess.TimeoutExpired:
+                      server.kill()
+                      server.wait()
+                  server_log.close()
+          call('git', 'diff', '--exit-code', '--', path, *fixtures)
+          PY
+      - name: Actual Badge browser regressions and original comparison
+        if: runner.os == 'Linux'
+        env:
+          BASE_SHA: b7566bc2504952d8c15487c713bedfeda5c9d6fc
+        shell: bash
+        run: |
+          python3 <<'PY'
+          """Linux Badge对照始终固定已修复Hook，只替换Badge原版并绑定相同fixture。"""
+          import json
+          import os
+          import subprocess
+          import time
+          import urllib.request
+          from pathlib import Path
+
+          root = Path.cwd()
+          path = 'src/components/NetworkIndicatorBadge.tsx'
+          fixed = (root / path).read_bytes()
+          test = 'tests/browser/network-badge.mjs'
+          fixtures = [test, 'tests/browser/network-badge-fixture.html', 'tests/browser/network-badge-fixture.jsx']
+          base = os.environ['BASE_SHA']
+          cli = ['npx', '--yes', '--package', '@playwright/cli@0.1.25', 'playwright-cli', '-s=counter-health-badge-ci']
+          server_log = open('/tmp/counter-health-badge-vite.log', 'w')
+          server = subprocess.Popen(['node', 'node_modules/vite/bin/vite.js', '--host', '127.0.0.1', '--port', '5198', '--strictPort'], stdout=server_log, stderr=subprocess.STDOUT)
+
+
+          def call(*args):
+              q = subprocess.run(args, capture_output=True, text=True, timeout=150)
+              assert q.returncode == 0, (q.stdout + q.stderr)[-2400:]
+              return q.stdout
+
+
+          def close():
+              q = subprocess.run([*cli, 'close'], capture_output=True, timeout=30)
+              assert q.returncode == 0
+
+
+          fixture_blobs = {name: call('git', 'hash-object', '--path=' + name, name).strip() for name in fixtures}
+          fixed_blob = call('git', 'hash-object', '--path=' + path, path).strip()
+          hook = 'src/hooks/useNetworkHealthIndicator.ts'
+          fixed_hook = (root / hook).read_bytes()
+          hook_blob = call('git', 'hash-object', '--path=' + hook, hook).strip()
+
+
+          def replay(kind):
+              call(*cli, 'open', 'about:blank', '--browser', 'chrome')
+              try:
+                  raw = call(*cli, 'run-code', '--filename', test)
+                  assert '### Result\n' in raw, raw[-1500:]
+                  report = json.JSONDecoder().raw_decode(raw.split('### Result\n', 1)[1].lstrip())[0]
+                  assert report['total'] == len(report['results']) == 15 and report['fixtureOnly']
+                  assert not any(row.get('fixtureError') for row in report['results']), report
+                  assert report['network'] == 'localhost only; no wallet/RPC'
+                  if kind == 'FIXED':
+                      assert report['passed'] and report['passedCount'] == 15 and not report['failed']
+                  else:
+                      assert not report['passed'] and report['passedCount'] == 2
+                      assert report['failed'] == ['badge-default', 'badge-invalid-latency', 'badge-initial-health', 'badge-observed-offline', 'badge-observed-optimal', 'badge-observed-degraded', 'badge-invalid-health', 'probe-pending', 'probe-healthy', 'probe-degraded', 'probe-offline', 'probe-timeout', 'probe-endpoint-reset']
+                  assert {name: call('git', 'hash-object', '--path=' + name, name).strip() for name in fixtures} == fixture_blobs
+                  assert report['originalBadgeUsesFixedHook'] and (root / hook).read_bytes() == fixed_hook
+                  value = {'total': 15, 'passed': report['passedCount'], 'failed': report['failed'], 'fixtureErrors': 0, 'fixtureOnly': True, 'results': report['results'], 'sourceBlob': call('git', 'hash-object', '--path=' + path, path).strip(), 'fixtureBlobs': fixture_blobs, 'dependencyBlobs': {hook: hook_blob}}
+                  print('BADGE_BROWSER_' + kind + ' ' + json.dumps(value), flush=True)
+              finally:
+                  close()
+
+
+          try:
+              ready = False
+              for _ in range(120):
+                  assert server.poll() is None, 'Vite exited'
+                  try:
+                      with urllib.request.urlopen('http://127.0.0.1:5198/', timeout=1) as response:
+                          ready = response.status == 200
+                      if ready:
+                          break
+                  except OSError:
+                      pass
+                  time.sleep(.25)
+              assert ready, 'Vite not ready'
+              replay('FIXED')
+              (root / path).write_bytes(subprocess.check_output(['git', 'show', base + ':' + path]))
+              replay('ORIGINAL')
+          finally:
+              (root / path).write_bytes(fixed)
+              try:
+                  close()
+              finally:
+                  server.terminate()
+                  try:
+                      server.wait(timeout=10)
+                  except subprocess.TimeoutExpired:
+                      server.kill()
+                      server.wait()
+                  server_log.close()
+          assert call('git', 'hash-object', '--path=' + path, path).strip() == fixed_blob
+          call('git', 'diff', '--exit-code', '--', path, *fixtures)
+          assert (root / hook).read_bytes() == fixed_hook
+          assert call('git', 'hash-object', '--path=' + hook, hook).strip() == hook_blob
+          PY
