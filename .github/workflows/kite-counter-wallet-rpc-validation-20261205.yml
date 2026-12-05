@@ -65,7 +65,7 @@ jobs:
 
 
           def git(*args): return subprocess.check_output(['git',*args],text=True).strip()
-          def blob(path): return git('hash-object','--path='+str(path),str(path))
+          def blob(path): return git('hash-object','--path='+path.as_posix(),path.as_posix())
 
 
           def regression(phase):
@@ -90,15 +90,15 @@ jobs:
           subprocess.run(['git','fetch','origin',base,'--depth=1'],check=True)
           fixed_result = regression('FIXED')
           try:
-              source.write_bytes(subprocess.check_output(['git','show',base+':'+str(source)]))
+              source.write_bytes(subprocess.check_output(['git','show',base+':'+source.as_posix()]))
               original = regression('ORIGINAL')
-              assert original['sourceBlob'] == git('rev-parse',base+':'+str(source)) != fixed_blob
+              assert original['sourceBlob'] == git('rev-parse',base+':'+source.as_posix()) != fixed_blob
           finally:
               source.write_bytes(fixed)
           restored = regression('FIXED_REPLAY')
           assert blob(source) == fixed_blob and blob(fixture) == fixture_blob and fixture.read_bytes() == final_tests
           assert git('rev-parse','HEAD') == head
-          assert subprocess.run(['git','diff','--exit-code','--',str(source),str(fixture),'package.json','package-lock.json']).returncode == 0
+          assert subprocess.run(['git','diff','--exit-code','--',source.as_posix(),fixture.as_posix(),'package.json','package-lock.json']).returncode == 0
           result = dict(source=head,node=subprocess.check_output(['node','--version'],text=True).strip(),
               phases=dict(FIXED=fixed_result,ORIGINAL=original,FIXED_REPLAY=restored),
               originalSourceBlob=original['sourceBlob'],counterChainBlob=restored['counterChainBlob'],
