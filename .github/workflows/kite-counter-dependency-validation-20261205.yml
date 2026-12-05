@@ -187,14 +187,15 @@ jobs:
           npm = node.parent / 'node_modules/npm/bin/npm-cli.js' if os.name == 'nt' else Path(shutil.which('npm')).resolve()
           assert npm.is_file()
           old_package = json.loads(git('show', base + ':package.json'))
-          package = json.loads(Path('package.json').read_text())
+          package = json.loads(Path('package.json').read_text(encoding='utf-8'))
           assert {k: v for k, v in package.items() if k != 'overrides'} == old_package
           assert package['overrides'] == {'ethers': {'ws': '8.23.1'}}
           selected = ['ethers', 'ws', 'vite', 'postcss', 'nanoid', 'rollup', 'source-map-js', 'esbuild', 'react', 'react-dom', '@tailwindcss/vite', 'eslint']
-          lock = json.loads(Path('package-lock.json').read_text())['packages']
+          lock = json.loads(Path('package-lock.json').read_text(encoding='utf-8'))['packages']
           versions = {}
           for name in selected:
-              installed = json.loads((Path('node_modules') / name / 'package.json').read_text())['version']
+              # 包作者等元数据可以包含Unicode，Windows默认ANSI不能解释合法UTF-8 JSON。
+              installed = json.loads((Path('node_modules') / name / 'package.json').read_text(encoding='utf-8'))['version']
               assert installed == lock['node_modules/' + name]['version']
               versions[name] = {'installed': installed, 'locked': installed}
           assert versions['ws']['installed'] == '8.23.1'
@@ -229,7 +230,7 @@ jobs:
                     'directDeclarationsUnchanged': True, 'targetedOverride': package['overrides'], 'selectedVersions': versions,
                     'sdkBinding': binding, 'before': before, 'after': after, 'manifestsAndSourceUnchanged': True,
                     'typecheckClaimed': False, 'realPaymentOrRPCClaimed': False}
-          Path('reports/dependency-validation.json').write_text(json.dumps(report, indent=2) + '\n')
+          Path('reports/dependency-validation.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
           print('COUNTER_DEPENDENCY_VALIDATION ' + json.dumps(report), flush=True)
           PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
