@@ -1,0 +1,241 @@
+name: Exact Counter dependency remediation validation
+on:
+  push:
+    branches: [codex/validate-counter-dependencies-20261205]
+permissions:
+  contents: read
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    env:
+      SOURCE_SHA: 119932a14434ed6328a4e6b8cc4d0340e352b8ee
+      BASE_SHA: b7566bc2504952d8c15487c713bedfeda5c9d6fc
+      SOURCE_BLOBS: '{"README.md": "b49accbdeafec898f7a89d0a2c26e84ab28096e3", "package.json": "9f0603418f60b103b95dc7888bb40894967f6f50", "package-lock.json": "cb13f55fcd2c7930580fa4065019c65c31d5fe4f", "src/dependency-transport.test.js": "4056d9859dc30b2560d79377b7f0e4da84e3f9a7"}'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 119932a14434ed6328a4e6b8cc4d0340e352b8ee
+          persist-credentials: false
+      - name: Verify exact source commit
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "119932a14434ed6328a4e6b8cc4d0340e352b8ee"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: node --test src/wallet-session.test.js src/dependency-transport.test.js
+      - run: npm run build
+      - name: Actual built-app dependency compatibility
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          python3 <<'PY'
+          """使用CLI新鲜快照引用检查生产构建；所有外部RPC与钱包均为本地模拟。"""
+          import hashlib
+          import json
+          import os
+          import re
+          import socket
+          import shutil
+          import subprocess
+          import time
+          import urllib.request
+          from pathlib import Path
+
+          h = Path(os.environ['RUNNER_TEMP']) / 'counter-dependency-browser'
+          h.mkdir(parents=True, exist_ok=True)
+          w = Path.cwd()
+          out = w / 'output/playwright'
+          out.mkdir(parents=True, exist_ok=True)
+          node = Path(shutil.which('node')).resolve()
+          env = dict(os.environ)
+          env['PATH'] = str(node.parent) + os.pathsep + env['PATH']
+          cli = ['npx', '--yes', '--package', '@playwright/cli@0.1.25', 'playwright-cli', '-s=counter-dependency-ci-20261205']
+
+
+          def call(label, *args):
+              q = subprocess.run([*cli, *args], cwd=w, env=env, capture_output=True, timeout=60)
+              text = (q.stdout + q.stderr).decode('utf-8', 'replace')
+              (h / ('counter-dependency-browser-' + label + '.log')).write_text(text, encoding='utf-8')
+              assert q.returncode == 0 and '### Error' not in text, (label, text[-2000:])
+              return text
+
+
+          def snapshot(name):
+              file = out / (name + '.md')
+              call(name, 'snapshot', '--filename', str(file))
+              return file.read_text(encoding='utf-8')
+
+
+          def ref(text, label):
+              rows = [line for line in text.splitlines() if 'button "' + label + '"' in line]
+              assert len(rows) == 1, (label, text)
+              assert '[disabled]' not in rows[0], rows[0]
+              return re.search(r'\[ref=(e\d+)\]', rows[0])[1]
+
+
+          def read_state(label, code):
+              path = out / (label + '.mjs')
+              path.write_text('async (page) => { ' + code + ' }\n', encoding='utf-8')
+              text = call(label, 'run-code', '--filename', str(path))
+              assert '### Result\n' in text
+              return json.JSONDecoder().raw_decode(text.split('### Result\n', 1)[1].lstrip())[0]
+
+
+          with socket.socket() as probe:
+              probe.bind(('127.0.0.1', 5196))
+          server_log = (h / 'counter-dependency-preview.log').open('wb')
+          server = subprocess.Popen([str(node), 'node_modules/vite/bin/vite.js', 'preview', '--host', '127.0.0.1', '--port', '5196', '--strictPort'], cwd=w, env=env, stdout=server_log, stderr=subprocess.STDOUT, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+          (h / 'counter_dependency_browser_setup.mjs').write_text('async (page) => {\n  // 只服务当前本地构建；外部Kite RPC全部替换，其他网络一律拒绝。\n  const origin = \'http://127.0.0.1:5196\';\n  const hash = \'0x\' + \'a\'.repeat(64);\n  await page.context().route(\'**/*\', async route => {\n    const request = route.request();\n    const url = new URL(request.url());\n    if (url.origin === origin) return route.continue();\n    if (url.origin !== \'https://rpc-testnet.gokite.ai\') return route.abort();\n    const headers = { \'access-control-allow-origin\': \'*\', \'access-control-allow-headers\': \'*\' };\n    if (request.method() === \'OPTIONS\') return route.fulfill({ status: 204, headers });\n    try {\n      const payload = request.postDataJSON();\n      const state = await page.evaluate(() => window.__dependencyFixture);\n      const receipt = {\n        transactionHash: hash, transactionIndex: \'0x0\', blockHash: \'0x\' + \'b\'.repeat(64),\n        blockNumber: \'0x10\', from: \'0x\' + \'1\'.repeat(40), to: \'0x67924334CAC5f87ce009FF0568E01930a74A1aEA\',\n        cumulativeGasUsed: \'0x5208\', gasUsed: \'0x5208\', effectiveGasPrice: \'0x1\',\n        logsBloom: \'0x\' + \'0\'.repeat(512), logs: [], status: \'0x1\', type: \'0x2\',\n      };\n      const answer = query => {\n        const values = {\n          eth_chainId: \'0x940\', eth_blockNumber: \'0x20\',\n          eth_call: \'0x\' + state.count.toString(16).padStart(64, \'0\'),\n          eth_getTransactionReceipt: state.sent.length ? receipt : null,\n        };\n        if (!(query.method in values)) throw new Error(\'Unexpected fixture RPC: \' + query.method);\n        return { jsonrpc: \'2.0\', id: query.id, result: values[query.method] };\n      };\n      return route.fulfill({ headers, json: Array.isArray(payload) ? payload.map(answer) : answer(payload) });\n    } catch (error) {\n      await page.evaluate(message => window.__dependencyFixture.errors.push(message), error.message);\n      return route.abort();\n    }\n  });\n  await page.addInitScript(() => {\n    localStorage.clear();\n    window.__dependencyFixture = { count: 7, sent: [], errors: [], chain: \'0x940\' };\n    const listeners = new Map();\n    window.__dependencyChangeChain = () => {\n      window.__dependencyFixture.chain = \'0x1\';\n      for (const callback of listeners.get(\'chainChanged\') || []) callback(\'0x1\');\n    };\n    window.ethereum = {\n      on(event, callback) {\n        const rows = listeners.get(event) || [];\n        listeners.set(event, [...rows, callback]);\n      },\n      removeListener(event, callback) {\n        listeners.set(event, (listeners.get(event) || []).filter(value => value !== callback));\n      },\n      async request({ method, params }) {\n        if (method === \'eth_accounts\' || method === \'eth_requestAccounts\') return [\'0x\' + \'1\'.repeat(40)];\n        if (method === \'eth_chainId\') return window.__dependencyFixture.chain;\n        if (method === \'eth_sendTransaction\') {\n          window.__dependencyFixture.sent.push(params[0]);\n          window.__dependencyFixture.count += 1;\n          return \'0x\' + \'a\'.repeat(64);\n        }\n        throw new Error(\'Unexpected synthetic wallet method: \' + method);\n      },\n    };\n  });\n  page.on(\'pageerror\', error => {\n    void page.evaluate(message => window.__dependencyFixture.errors.push(message), error.message);\n  });\n  await page.goto(origin);\n  await page.waitForFunction(() => document.querySelector(\'p[aria-live="polite"]\')?.textContent.trim() === \'7\');\n  return { fixtureOnly: true, buildPreview: true, initialCount: 7 };\n}\n', encoding='utf-8')
+          checks = []
+          try:
+              for _ in range(50):
+                  assert server.poll() is None, 'preview提前退出，不得操作端口上的其他应用'
+                  try:
+                      with urllib.request.urlopen('http://127.0.0.1:5196', timeout=1) as response:
+                          assert response.status == 200
+                      break
+                  except OSError:
+                      time.sleep(0.1)
+              else:
+                  raise AssertionError('preview未启动')
+              call('open', 'open', 'about:blank', '--browser', 'chrome')
+              call('empty-snapshot', 'snapshot')
+              call('setup', 'run-code', '--filename', str(h / 'counter_dependency_browser_setup.mjs'))
+              first = snapshot('initial')
+              assert re.search(r'(?m)^\s*-\s+paragraph(?: \[[^\]]+\])?: "?7"?\s*$', first)
+              assert 'Read-only' in first and 'button "+1"' in first and '[disabled]' in first
+              checks.append('built-app-reads-without-wallet')
+              call('connect-open', 'click', ref(first, 'Connect wallet'))
+              selection = snapshot('wallet-selection')
+              call('choose-wallet', 'click', ref(selection, 'Browser wallet'))
+              read_state('wait-connected', 'await page.waitForFunction(() => document.querySelector(".wallet-address")); return { connected: true };')
+              connected = snapshot('wallet-connected')
+              call('done', 'click', ref(connected, 'Done'))
+              ready = snapshot('ready')
+              increment = ref(ready, '+1')
+              checks.append('synthetic-wallet-connection-enables-write')
+              call('increment', 'click', increment)
+              read_state('wait-confirmed', 'await page.waitForFunction(() => document.querySelector("p[aria-live=polite]")?.textContent.trim() === "8"); return { count: 8 };')
+              confirmed = snapshot('confirmed')
+              assert 'Transaction confirmed' in confirmed and 'Confirmed' in confirmed
+              ref(confirmed, '+1')
+              checks.append('one-increment-confirmation-and-refresh')
+              read_state('change-network', 'await page.evaluate(() => window.__dependencyChangeChain()); return { syntheticNetworkChange: true };')
+              readonly = snapshot('network-changed')
+              assert 'Read-only' in readonly
+              for label in ['+1', '−1']:
+                  rows = [line for line in readonly.splitlines() if 'button "' + label + '"' in line]
+                  assert len(rows) == 1 and '[disabled]' in rows[0]
+              checks.append('network-change-revokes-write-access')
+              state = read_state('observations', 'return await page.evaluate(() => window.__dependencyFixture);')
+              assert state['errors'] == [] and len(state['sent']) == 1 and state['count'] == 8
+              tx = state['sent'][0]
+              assert tx['from'] == '0x' + '1' * 40 and tx['chainId'] == '0x940' and tx['value'] == '0x0'
+              assert tx['to'] == '0x67924334CAC5f87ce009FF0568E01930a74A1aEA'
+              code = 'import { Interface } from "ethers"; import abi from "./abis/Counter.json" with {type:"json"}; console.log(new Interface(abi).encodeFunctionData("increment"));'
+              expected = subprocess.check_output([str(node), '--input-type=module', '-e', code], cwd=w, env=env).decode().strip()
+              assert tx['data'] == expected
+              report = {'fixtureOnly': True, 'builtPreviewUsed': True, 'checks': checks, 'passed': len(checks), 'failed': 0, 'fixtureErrors': 0,
+                        'observed': state, 'realPaymentOrRPCClaimed': False,
+                        'sourceSHA256': {name: hashlib.sha256((w / name).read_bytes()).hexdigest() for name in ['README.md', 'package.json', 'package-lock.json', 'src/dependency-transport.test.js']},
+                        'buildSHA256': {str(file.relative_to(w)).replace('\\', '/'): hashlib.sha256(file.read_bytes()).hexdigest() for file in (w / 'dist').rglob('*') if file.is_file()}}
+              (h / 'counter-dependency-browser.json').write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+              print(json.dumps({'checks': checks, 'passed': len(checks), 'failed': 0, 'fixtureOnly': True}, ensure_ascii=False), flush=True)
+          finally:
+              q = subprocess.run([*cli, 'close'], cwd=w, env=env, capture_output=True, timeout=30)
+              (h / 'counter-dependency-browser-closed.log').write_bytes(q.stdout + q.stderr)
+              server.terminate()
+              try:
+                  server.wait(timeout=5)
+              except subprocess.TimeoutExpired:
+                  server.kill()
+                  server.wait(timeout=5)
+              server_log.close()
+
+          report = json.loads((h / 'counter-dependency-browser.json').read_text(encoding='utf-8'))
+          report['sourceBlobs'] = {p: subprocess.check_output(['git','hash-object','--path='+p,p]).decode().strip() for p in report['sourceSHA256']}
+          print('COUNTER_DEPENDENCY_BROWSER ' + json.dumps(report), flush=True)
+          PY
+      - name: Verify compatible lock and clean audits
+        shell: bash
+        run: |
+          python <<'PY'
+          """绑定真实原锁审计失败、兼容范围、实际已装版本及新锁双审计零结果。"""
+          import json
+          import os
+          import shutil
+          import subprocess
+          import tempfile
+          from pathlib import Path
+
+          w = Path.cwd()
+          source, base = os.environ['SOURCE_SHA'], os.environ['BASE_SHA']
+          expected = json.loads(os.environ['SOURCE_BLOBS'])
+          git = lambda *args: subprocess.check_output(['git', *args]).decode().strip()
+          assert git('rev-parse', 'HEAD') == source
+          assert {p: git('hash-object', '--path=' + p, p) for p in expected} == expected
+          subprocess.run(['git', 'fetch', 'origin', base, '--depth=1'], check=True)
+          node = Path(shutil.which('node')).resolve()
+          npm = node.parent / 'node_modules/npm/bin/npm-cli.js' if os.name == 'nt' else Path(shutil.which('npm')).resolve()
+          assert npm.is_file()
+          old_package = json.loads(git('show', base + ':package.json'))
+          package = json.loads(Path('package.json').read_text())
+          assert {k: v for k, v in package.items() if k != 'overrides'} == old_package
+          assert package['overrides'] == {'ethers': {'ws': '8.23.1'}}
+          selected = ['ethers', 'ws', 'vite', 'postcss', 'nanoid', 'rollup', 'source-map-js', 'esbuild', 'react', 'react-dom', '@tailwindcss/vite', 'eslint']
+          lock = json.loads(Path('package-lock.json').read_text())['packages']
+          versions = {}
+          for name in selected:
+              installed = json.loads((Path('node_modules') / name / 'package.json').read_text())['version']
+              assert installed == lock['node_modules/' + name]['version']
+              versions[name] = {'installed': installed, 'locked': installed}
+          assert versions['ws']['installed'] == '8.23.1'
+          script = '''const fs=require('fs'),path=require('path'),{createRequire}=require('module');const p=JSON.parse(fs.readFileSync('package.json'));const root=createRequire(path.join(process.cwd(),'package.json'));const semver=root('semver');for(const[n,range]of Object.entries({...p.dependencies,...p.devDependencies})){if(!semver.satisfies(JSON.parse(fs.readFileSync(path.join('node_modules',n,'package.json'))).version,range))throw Error(n);}const sdk=createRequire(root.resolve('ethers'));const ws=JSON.parse(fs.readFileSync(path.join(path.dirname(sdk.resolve('ws')),'package.json')));console.log(JSON.stringify({rootRangesSatisfied:true,ethersWsInstalled:ws.version,ethersDeclaredWs:JSON.parse(fs.readFileSync('node_modules/ethers/package.json')).dependencies.ws}));'''
+          binding = json.loads(subprocess.check_output([str(node), '-e', script]))
+          assert binding == {'rootRangesSatisfied': True, 'ethersWsInstalled': '8.23.1', 'ethersDeclaredWs': '8.21.0'}
+          before = {}
+          Path('reports').mkdir(exist_ok=True)
+          with tempfile.TemporaryDirectory() as temp:
+              root = Path(temp)
+              for p in ['package.json', 'package-lock.json']:
+                  (root / p).write_bytes(subprocess.check_output(['git', 'show', base + ':' + p]))
+              for kind, flags, total in [('all', [], 17), ('production', ['--omit=dev'], 8)]:
+                  q = subprocess.run([str(node), str(npm), 'audit', '--package-lock-only', '--json', *flags], cwd=root, capture_output=True)
+                  assert q.returncode == 1
+                  audit = json.loads(q.stdout)
+                  assert audit['metadata']['vulnerabilities']['total'] == total
+                  Path('reports/dependency-before-' + kind + '.json').write_bytes(q.stdout)
+                  before[kind] = {'commandExit': q.returncode, 'vulnerabilities': audit['metadata']['vulnerabilities']}
+          after = {}
+          for kind, flags in [('all', []), ('production', ['--omit=dev'])]:
+              q = subprocess.run([str(node), str(npm), 'audit', '--json', *flags], capture_output=True)
+              assert q.returncode == 0
+              audit = json.loads(q.stdout)
+              assert not audit['vulnerabilities'] and audit['metadata']['vulnerabilities']['total'] == 0
+              Path('reports/dependency-after-' + kind + '.json').write_bytes(q.stdout)
+              after[kind] = {'commandExit': q.returncode, 'vulnerabilities': audit['metadata']['vulnerabilities']}
+          assert {p: git('hash-object', '--path=' + p, p) for p in expected} == expected
+          report = {'source': source, 'base': base, 'platform': os.name,
+                    'node': subprocess.check_output([str(node), '--version']).decode().strip(),
+                    'sourceBlobs': expected, 'baseManifestBlobs': {p: git('rev-parse', base + ':' + p) for p in ['package.json', 'package-lock.json']},
+                    'directDeclarationsUnchanged': True, 'targetedOverride': package['overrides'], 'selectedVersions': versions,
+                    'sdkBinding': binding, 'before': before, 'after': after, 'manifestsAndSourceUnchanged': True,
+                    'typecheckClaimed': False, 'realPaymentOrRPCClaimed': False}
+          Path('reports/dependency-validation.json').write_text(json.dumps(report, indent=2) + '\n')
+          print('COUNTER_DEPENDENCY_VALIDATION ' + json.dumps(report), flush=True)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: dependency-validation-${{ matrix.os }}
+          path: |
+            reports/
+            output/playwright/
