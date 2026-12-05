@@ -1,0 +1,110 @@
+name: Exact Counter Gas estimator source validation
+on:
+  push:
+    branches: [codex/validate-counter-gas-exact-20261205]
+permissions:
+  contents: read
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 1fde1fa4c2d9339b279c3cfdc1637b39ebf5a57a
+          persist-credentials: false
+      - name: Verify exact source commit
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "1fde1fa4c2d9339b279c3cfdc1637b39ebf5a57a"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: node --experimental-strip-types --test src/wallet-session.test.js src/utils/gasEstimatorHelper.test.js
+      - run: npm run build
+      - name: Preserve manifests and disclose existing dependency findings
+        shell: bash
+        run: |
+          git fetch origin b7566bc2504952d8c15487c713bedfeda5c9d6fc --depth=1
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import {execFileSync,spawnSync} from 'node:child_process';
+          for(const p of ['package.json','package-lock.json']) assert.equal(execFileSync('git',['hash-object','--path='+p,p]).toString().trim(),execFileSync('git',['rev-parse','b7566bc2504952d8c15487c713bedfeda5c9d6fc:'+p]).toString().trim());
+          const q=spawnSync(process.platform==='win32'?'npm.cmd':'npm',['audit','--omit=dev','--json'],{encoding:'utf8',shell:process.platform==='win32'});
+          assert.ok(q.status===0||q.status===1,q.stderr);
+          const audit=JSON.parse(q.stdout);
+          assert.ok(!audit.error&&audit.metadata?.vulnerabilities);
+          console.log('EXISTING_DEPENDENCY_AUDIT '+JSON.stringify({commandExit:q.status,vulnerabilities:audit.metadata.vulnerabilities}));
+          JS
+      - name: Original Gas regressions with identical final tests
+        shell: bash
+        run: |
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import {readFileSync,writeFileSync} from 'node:fs';
+          import {execFileSync,spawnSync} from 'node:child_process';
+          const path='src/utils/gasEstimatorHelper.ts';
+          const test='src/utils/gasEstimatorHelper.test.js';
+          const git=(...a)=>execFileSync('git',a).toString().trim();
+          const fixed=readFileSync(path);
+          const testBlob=git('hash-object','--path='+test,test);
+          try {
+            writeFileSync(path,execFileSync('git',['show','b7566bc2504952d8c15487c713bedfeda5c9d6fc:'+path]));
+            const q=spawnSync(process.execPath,['--experimental-strip-types','--test',test],{encoding:'utf8'});
+            console.log(q.stdout+q.stderr);
+            assert.equal(q.status,1);
+            for(const marker of ['# tests 11','# pass 4','# fail 7','# cancelled 0','# skipped 0']) assert.ok(q.stdout.includes(marker),marker);
+            console.log('GAS_ORIGINAL_REGRESSION '+JSON.stringify({tests:11,passed:4,failed:7,sourceBlob:git('hash-object','--path='+path,path),testBlob}));
+          } finally { writeFileSync(path,fixed); }
+          assert.equal(git('hash-object','--path='+test,test),testBlob);
+          assert.equal(git('hash-object','--path='+path,path),git('rev-parse','1fde1fa4c2d9339b279c3cfdc1637b39ebf5a57a:'+path));
+          git('diff','--exit-code','--',path,test);
+          JS
+      - name: Independent Decimal oracle on the fixed source
+        if: runner.os == 'Linux'
+        env:
+          BASE_SHA: b7566bc2504952d8c15487c713bedfeda5c9d6fc
+        shell: bash
+        run: |
+          python3 <<'PY'
+          import json
+          import subprocess
+          from decimal import Decimal, ROUND_CEILING, ROUND_HALF_UP, localcontext
+          from pathlib import Path
+          w = Path.cwd()
+          rows = []
+          for base in [0, 1, 100, 9007199254740993, (1 << 200) + 17]:
+              for multiplier in [0.5, 1, 1.1, 1.15, 1.0000000000000002, 1e-7, 1e21, 5e-324, 1.7976931348623157e308]:
+                  for tip in [None, 0, 7]:
+                      for units in [0, 1, 50000, 9007199254740993]:
+                          rows.append({'base': str(base), 'multiplier': multiplier, 'tip': None if tip is None else str(tip), 'units': str(units)})
+          script = '''import fs from 'node:fs';
+          import {estimateEip1559Gas} from './src/utils/gasEstimatorHelper.ts';
+          const rows=JSON.parse(fs.readFileSync(0,'utf8'));
+          const out=rows.map(x=>estimateEip1559Gas({baseFeePerGas:BigInt(x.base),bufferMultiplier:x.multiplier,...(x.tip===null?{}:{maxPriorityFeePerGas:BigInt(x.tip)})},BigInt(x.units)));
+          console.log(JSON.stringify(out,(_k,v)=>typeof v==='bigint'?v.toString():v));'''
+          q = subprocess.run(['node', '--experimental-strip-types', '--input-type=module', '-e', script], cwd=w, input=json.dumps(rows).encode(), capture_output=True)
+          assert q.returncode == 0, q.stderr.decode(errors='replace')[-1200:]
+          out = json.loads(q.stdout)
+          assert len(rows) == len(out) == 540
+          with localcontext() as context:
+              context.prec = 1000
+              for index, (source, actual) in enumerate(zip(rows, out)):
+                  priority = int(source['tip']) if source['tip'] is not None else 1500000000
+                  base = (Decimal(source['base']) * Decimal(str(source['multiplier']))).to_integral_value(rounding=ROUND_CEILING)
+                  total = int(base) + priority
+                  gas = (Decimal(source['units']) * Decimal('1.2')).to_integral_value(rounding=ROUND_CEILING)
+                  display = (Decimal(total) / Decimal(1000000000)).quantize(Decimal('0.0001'), rounding=ROUND_HALF_UP)
+                  expected = {'maxFeePerGas': str(total), 'maxPriorityFeePerGas': str(priority), 'suggestedGasLimit': str(gas), 'formattedMaxGwei': format(display, 'f')}
+                  assert actual == expected, (index, source, actual, expected)
+
+          def blob(name):
+              return subprocess.check_output(['git', 'hash-object', '--path=' + name, name]).decode().strip()
+          print('GAS_DECIMAL_ORACLE ' + json.dumps({'cases': 540, 'passed': 540, 'sourceBlob': blob('src/utils/gasEstimatorHelper.ts'), 'testBlob': blob('src/utils/gasEstimatorHelper.test.js'), 'privateValidationOnly': True}), flush=True)
+          PY
