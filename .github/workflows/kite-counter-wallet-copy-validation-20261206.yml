@@ -15,11 +15,11 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 015671e8009ae39c1c4dc7a03ea775ae7b632aa0
+          ref: 24be759ed6c2bdbce19403bd2046caa87b28e07c
           persist-credentials: false
       - name: Verify exact source commit
         shell: bash
-        run: test "$(git rev-parse HEAD)" = "015671e8009ae39c1c4dc7a03ea775ae7b632aa0"
+        run: test "$(git rev-parse HEAD)" = "24be759ed6c2bdbce19403bd2046caa87b28e07c"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 22
