@@ -1,0 +1,131 @@
+name: Exact Counter refresh timer source validation
+on:
+  push:
+    branches: [codex/validate-counter-refresh-timer-20261205]
+permissions:
+  contents: read
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: df7c4a50f312d1c60d69f14573ce589b1f51c992
+          persist-credentials: false
+      - name: Verify exact source commit
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "df7c4a50f312d1c60d69f14573ce589b1f51c992"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: node --test src/wallet-session.test.js
+      - run: npm run build
+      - name: Preserve manifests and disclose existing dependency findings
+        shell: bash
+        run: |
+          git fetch origin b7566bc2504952d8c15487c713bedfeda5c9d6fc --depth=1
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import {execFileSync,spawnSync} from 'node:child_process';
+          for(const p of ['package.json','package-lock.json']) assert.equal(execFileSync('git',['hash-object','--path='+p,p]).toString().trim(),execFileSync('git',['rev-parse','b7566bc2504952d8c15487c713bedfeda5c9d6fc:'+p]).toString().trim());
+          const q=spawnSync(process.platform==='win32'?'npm.cmd':'npm',['audit','--omit=dev','--json'],{encoding:'utf8',shell:process.platform==='win32'});
+          assert.ok(q.status===0||q.status===1,q.stderr);
+          const audit=JSON.parse(q.stdout);
+          assert.ok(!audit.error&&audit.metadata?.vulnerabilities);
+          console.log('EXISTING_DEPENDENCY_AUDIT '+JSON.stringify({commandExit:q.status,vulnerabilities:audit.metadata.vulnerabilities}));
+          JS
+      - name: Actual timer browser regressions and original comparison
+        if: runner.os == 'Linux'
+        env:
+          BASE_SHA: b7566bc2504952d8c15487c713bedfeda5c9d6fc
+        shell: bash
+        run: |
+          python3 <<'PY'
+          """Linux精确源真实组件回放，旧源码和最终测试绑定分别记录。"""
+          import json
+          import os
+          import subprocess
+          import time
+          import urllib.request
+          from pathlib import Path
+
+          root = Path.cwd()
+          path = 'src/components/AutoRefreshTimer.tsx'
+          fixed = (root / path).read_bytes()
+          test = 'tests/browser/refresh-timer.mjs'
+          fixtures = [test, 'tests/browser/refresh-timer-fixture.html', 'tests/browser/refresh-timer-fixture.jsx']
+          base = os.environ['BASE_SHA']
+          cli = ['npx', '--yes', '--package', '@playwright/cli@0.1.25', 'playwright-cli', '-s=counter-timer-ci']
+          server_log = open('/tmp/counter-timer-vite.log', 'w')
+          server = subprocess.Popen(['node', 'node_modules/vite/bin/vite.js', '--host', '127.0.0.1', '--port', '5194', '--strictPort'], stdout=server_log, stderr=subprocess.STDOUT)
+
+          def call(*args):
+              q = subprocess.run(args, capture_output=True, text=True, timeout=150)
+              assert q.returncode == 0, (q.stdout + q.stderr)[-2800:]
+              return q.stdout
+
+          def close():
+              q = subprocess.run([*cli, 'close'], capture_output=True, timeout=30)
+              assert q.returncode == 0
+
+          fixture_blobs = {p: call('git', 'hash-object', '--path=' + p, p).strip() for p in fixtures}
+
+          def replay(kind):
+              call(*cli, 'open', 'about:blank', '--browser', 'chrome')
+              try:
+                  raw = call(*cli, 'run-code', '--filename', test)
+                  assert '### Result\n' in raw, raw[-2000:]
+                  report = json.JSONDecoder().raw_decode(raw.split('### Result\n', 1)[1].lstrip())[0]
+                  assert report['total'] == len(report['results']) == 11 and report['fixtureOnly']
+                  assert not any(row.get('fixtureError') for row in report['results']), report
+                  if kind == 'FIXED':
+                      assert report['passed'] and not report['failed'], report
+                  else:
+                      assert not report['passed'] and report['failed'] == ['exact-deadline', 'strict-once', 'callback-change', 'interval-change', 'late-callback', 'default-interval', 'invalid-interval'], report
+                  if kind == 'ORIGINAL':
+                      strict = next(row for row in report['results'] if row['name'] == 'strict-once')
+                      assert len(strict['calls']) == 2 and strict['calls'][0]['time'] == strict['calls'][1]['time']
+                  assert {p: call('git', 'hash-object', '--path=' + p, p).strip() for p in fixtures} == fixture_blobs
+                  result = {'total': 11, 'passed': 11 - len(report['failed']), 'failed': report['failed'], 'fixtureErrors': 0, 'fixtureOnly': True, 'results': report['results'], 'sourceBlob': call('git', 'hash-object', '--path=' + path, path).strip(), 'fixtureBlobs': fixture_blobs}
+                  print('TIMER_BROWSER_' + kind + ' ' + json.dumps(result), flush=True)
+              finally:
+                  close()
+
+          try:
+              ready = False
+              for _ in range(120):
+                  assert server.poll() is None, 'Vite exited'
+                  try:
+                      with urllib.request.urlopen('http://127.0.0.1:5194/', timeout=1) as response:
+                          ready = response.status == 200
+                      if ready:
+                          break
+                  except OSError:
+                      pass
+                  time.sleep(.25)
+              assert ready, 'Vite not ready'
+              replay('FIXED')
+              (root / path).write_bytes(subprocess.check_output(['git', 'show', base + ':' + path]))
+              replay('ORIGINAL')
+          finally:
+              (root / path).write_bytes(fixed)
+              try:
+                  close()
+              finally:
+                  server.terminate()
+                  try:
+                      server.wait(timeout=10)
+                  except subprocess.TimeoutExpired:
+                      server.kill()
+                      server.wait()
+                  server_log.close()
+          call('git', 'diff', '--exit-code', '--', path, *fixtures)
+          PY
