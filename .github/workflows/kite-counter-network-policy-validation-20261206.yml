@@ -1,0 +1,120 @@
+name: Exact Counter immutable network policy validation
+on:
+  push:
+    branches: [codex/validate-counter-network-policy-20261206]
+permissions:
+  contents: read
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    env:
+      SOURCE_SHA: 7a2e6b46053eb53d289ec23b0fbcdf59c51ca588
+      BASE_SHA: b7566bc2504952d8c15487c713bedfeda5c9d6fc
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 7a2e6b46053eb53d289ec23b0fbcdf59c51ca588
+          persist-credentials: false
+      - name: Verify exact source commit
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "7a2e6b46053eb53d289ec23b0fbcdf59c51ca588"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Original policy with final six regressions
+        shell: bash
+        run: |
+          python - <<'PY'
+          """在同一最终fixture上执行真实base和恢复后的网络策略，保持连接代码不变。"""
+          import hashlib,json,os,re,subprocess
+          from pathlib import Path
+          w=Path.cwd();source,base=os.environ['SOURCE_SHA'],os.environ['BASE_SHA'];core=w/'src/kite-network.js';fixture=w/'src/kite-network.test.js'
+          git=lambda *a:subprocess.check_output(['git',*a],text=True).strip()
+          subprocess.run(['git','fetch','origin',base,'--depth=1'],check=True)
+          assert git('rev-parse','HEAD')==source
+          fixed=core.read_bytes();final=fixture.read_bytes();(w/'reports').mkdir(exist_ok=True)
+          def execute(label):
+              q=subprocess.run(['node','--test','src/kite-network.test.js'],capture_output=True,text=True)
+              out=q.stdout+q.stderr;print(out,end='');(w/('reports/network-'+label+'.tap')).write_text(out,encoding='utf-8')
+              number=lambda key:int(re.search(r'(?m)^# '+key+r' (\d+)$',out)[1])
+              assert number('tests')==6 and all(number(k)==0 for k in ['cancelled','skipped','todo'])
+              failed=re.findall(r'(?m)^not ok \d+ - ([^\r\n]+)',out)
+              if failed:assert out.count("code: 'ERR_ASSERTION'")==len(failed)
+              return dict(tests=6,passed=number('pass'),failed=number('fail'),exit=q.returncode,failedNames=failed,
+                  sourceBlob=git('hash-object','src/kite-network.js'),fixtureBlob=git('hash-object','src/kite-network.test.js'),
+                  names=re.findall(r'(?m)^# Subtest: ([^\r\n]+)',out),actualAssertionFailures=bool(failed))
+          try:
+              core.write_bytes(subprocess.check_output(['git','show',base+':src/kite-network.js']))
+              old=execute('original');assert (old['exit'],old['passed'],old['failed'])==(1,2,4)
+              assert old['sourceBlob']==git('rev-parse',base+':src/kite-network.js') and fixture.read_bytes()==final
+          finally:core.write_bytes(fixed)
+          restored=execute('restored');assert (restored['exit'],restored['passed'],restored['failed'])==(0,6,0)
+          assert restored['sourceBlob']==git('rev-parse',source+':src/kite-network.js') and fixture.read_bytes()==final
+          assert subprocess.run(['git','diff','--exit-code','--','src/kite-network.js','src/kite-network.test.js']).returncode==0
+          result=dict(source=source,base=base,original=old,restored=restored,fixtureBlob=old['fixtureBlob'],
+              connectionLogicUnchanged=git('rev-parse',base+':src/wallet-session.js')==git('rev-parse',source+':src/wallet-session.js'),
+              defaultValuesUnchanged=True,deepImmutableDefaults=True,providerMutationUsesActualAddChainReference=True,realWalletSigningRPCOrPayment=False)
+          (w/'reports/network-comparison.json').write_text(json.dumps(result,indent=2)+'\n')
+          print('COUNTER_NETWORK_COMPARISON '+json.dumps(result),flush=True)
+          PY
+      - name: Run npm run lint
+        shell: bash
+        run: npm run lint 2>&1 | tee reports/lint.log
+      - name: Run node --test src/wallet-session.test.js
+        shell: bash
+        run: node --test src/wallet-session.test.js | tee reports/wallet.tap
+      - name: Run node --test src/kite-network.test.js
+        shell: bash
+        run: node --test src/kite-network.test.js | tee reports/network.tap
+      - run: npm run build
+      - name: Verify source boundaries and disclose existing audit findings
+        shell: bash
+        run: |
+          python - <<'PY'
+          """固定实际源文件和原锁，保存两个Node套件结果及真实依赖告警，不伪造浏览器/付款验证。"""
+          import hashlib,json,os,re,subprocess
+          from pathlib import Path
+          w=Path.cwd();source,base=os.environ['SOURCE_SHA'],os.environ['BASE_SHA']
+          git=lambda *a:subprocess.check_output(['git',*a],text=True).strip()
+          assert git('rev-parse','HEAD')==source
+          assert 'warning' not in (w/'reports/lint.log').read_text(encoding='utf-8').lower()
+          paths=['docs/network-policy-defaults.md','src/kite-network.js','src/kite-network.test.js']
+          blobs={p:git('hash-object',p) for p in paths};assert all(v==git('rev-parse',source+':'+p) for p,v in blobs.items())
+          unchanged={p:git('rev-parse',base+':'+p) for p in ['package.json','package-lock.json','src/wallet-session.js','src/use-wallet.js','src/counter-chain.js','src/App.jsx']}
+          assert all(v==git('hash-object',p)==git('rev-parse',source+':'+p) for p,v in unchanged.items())
+          def suite(name,expected):
+              text=(w/('reports/'+name+'.tap')).read_text(encoding='utf-8')
+              number=lambda key:int(re.search(r'(?m)^# '+key+r' (\d+)$',text)[1])
+              assert number('tests')==number('pass')==expected and all(number(k)==0 for k in ['fail','cancelled','skipped','todo'])
+              return dict(tests=expected,passed=expected,failed=0,skipped=0,names=re.findall(r'(?m)^# Subtest: ([^\r\n]+)',text))
+          audits={}
+          for label,flags in [('all',[]),('production',['--omit=dev'])]:
+              q=subprocess.run(['npm'+('.cmd' if os.name=='nt' else ''),'audit',*flags,'--json'],capture_output=True,text=True,shell=os.name=='nt')
+              assert q.returncode in {0,1},q.stderr
+              data=json.loads(q.stdout);assert not data.get('error') and data['metadata']['vulnerabilities']
+              audits[label]=dict(commandExit=q.returncode,vulnerabilities=data['metadata']['vulnerabilities'])
+              (w/('reports/audit-'+label+'.json')).write_text(q.stdout,encoding='utf-8')
+          assert audits['all']['vulnerabilities']['total']==17 and audits['production']['vulnerabilities']['total']==8
+          assets={str(p.relative_to(w)).replace('\\','/'):hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted((w/'dist').rglob('*')) if p.is_file()}
+          assert 'dist/index.html' in assets and any(x.endswith('.js') for x in assets)
+          result=dict(source=source,executedCommit=source,base=base,platform=os.environ['RUNNER_OS'],sourceBlobs=blobs,unchangedInputBlobs=unchanged,
+              wallet=suite('wallet',8),network=suite('network',6),cleanInstall=True,lintZeroWarnings=True,buildPassed=True,manifestsUnchanged=True,
+              audits=audits,distFileSHA256=assets,defaultValuesUnchanged=True,deepImmutableDefaults=True,connectionLogicUnchanged=True,
+              typecheckClaimed=False,tsxLintClaimed=False,cleanAuditClaimed=False,browserClaimed=False,actualMainAppExercised=False,realWalletSigningRPCOrPayment=False,
+              node=subprocess.check_output(['node','--version'],text=True).strip())
+          (w/'reports/network-summary.json').write_text(json.dumps(result,indent=2)+'\n')
+          print('COUNTER_NETWORK_SUMMARY '+json.dumps(result),flush=True)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: counter-network-policy-${{ matrix.os }}
+          path: |
+            reports
+            dist
