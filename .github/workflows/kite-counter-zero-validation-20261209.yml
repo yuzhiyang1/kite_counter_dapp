@@ -1,0 +1,152 @@
+name: Exact Counter zero-decrement source validation
+on:
+  push:
+    branches: [codex/validate-counter-zero-20261209]
+permissions:
+  contents: read
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    env:
+      SOURCE_SHA: 8ae8a3d6e3d247bdca9a760bb8834989de195d2d
+      BASE_SHA: b7566bc2504952d8c15487c713bedfeda5c9d6fc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 8ae8a3d6e3d247bdca9a760bb8834989de195d2d
+          persist-credentials: false
+      - name: Verify exact source and create reports
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "8ae8a3d6e3d247bdca9a760bb8834989de195d2d"
+          git fetch origin b7566bc2504952d8c15487c713bedfeda5c9d6fc --depth=1
+          mkdir -p reports
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Run npm ci
+        run: npm ci
+      - name: Run npm run lint
+        shell: bash
+        run: npm run lint 2>&1 | tee reports/lint.log
+      - name: Run node --test src/wallet-session.test.js
+        shell: bash
+        run: node --test src/wallet-session.test.js 2>&1 | tee reports/wallet.tap
+      - name: Run npm run build
+        shell: bash
+        run: npm run build 2>&1 | tee reports/build.log
+      - name: Actual browser fixed original and restored comparison
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          python - <<'COUNTER_ZERO_PY'
+          """Linux按同一最终夹具复演真实App；分别开关浏览器，隔离初始化脚本。"""
+          from pathlib import Path
+          import json,subprocess,os,time,urllib.request,hashlib
+          root=Path.cwd();reports=root/'reports';reports.mkdir(exist_ok=True)
+          base=os.environ['BASE_SHA'];source=os.environ['SOURCE_SHA']
+          app=root/'src/App.jsx';fixed=app.read_bytes();fixture='tests/browser/counter-zero-decrement.mjs'
+          cli=['npx','--yes','--package','@playwright/cli@0.1.25','playwright-cli','-s=counter-zero-ci']
+          def call(*args):
+           q=subprocess.run(list(map(str,args)),capture_output=True,text=True,encoding='utf-8',timeout=180)
+           assert q.returncode==0 and '### Error' not in q.stdout,(q.stdout+q.stderr)[-2400:]
+           return q.stdout
+          def blob(path):return call('git','hash-object','--path='+path,path).strip()
+          fixedBlob=blob('src/App.jsx');fixtureBlob=blob(fixture)
+          log=(reports/'vite.log').open('w')
+          server=subprocess.Popen(['node','node_modules/vite/bin/vite.js','--host','127.0.0.1','--port','5195','--strictPort'],stdout=log,stderr=subprocess.STDOUT)
+          expectedFailures=['known zero blocks a decrement wallet prompt','sync from positive to zero disables only decrement','failed sync retains the zero snapshot and its decrement state']
+          def close():
+           q=subprocess.run([*cli,'close'],capture_output=True,timeout=30);assert q.returncode==0
+          def replay(phase):
+           call(*cli,'open','about:blank','--browser','chrome')
+           try:
+            raw=call(*cli,'run-code','--filename',fixture);(reports/('browser-'+phase+'.log')).write_text(raw,encoding='utf-8')
+            assert '### Result\n' in raw
+            d=json.JSONDecoder().raw_decode(raw.split('### Result\n',1)[1].lstrip())[0]
+            assert d['tests']==len(d['results'])==7 and d['passed']==(4 if phase=='ORIGINAL' else 7)
+            assert not d['pageErrors'] and d['fixtureOnly'] and d['actualAppAndWalletAndEthersPaths'] and not d['realWalletOrRPCOrPayment']
+            failed=[r for r in d['results'] if not r['passed']]
+            assert [r['name'] for r in failed]==(expectedFailures if phase=='ORIGINAL' else [])
+            assert all(r['error'].startswith('Error: ') and 'locator.' not in r['error'] and 'Timeout' not in r['error'] for r in failed)
+            assert blob(fixture)==fixtureBlob
+            d.update(phase=phase,source=source,appBlob=blob('src/App.jsx'),fixtureBlob=fixtureBlob,fixtureSHA256=hashlib.sha256((root/fixture).read_bytes()).hexdigest(),fixtureErrors=0)
+            if phase!='ORIGINAL':assert d['appBlob']==fixedBlob
+            (reports/('browser-'+phase+'.json')).write_text(json.dumps(d,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
+            print('COUNTER_ZERO_BROWSER_'+phase+' '+json.dumps(d),flush=True)
+           finally:close()
+          try:
+           ready=False
+           for _ in range(120):
+            assert server.poll() is None,'Vite exited'
+            try:
+             with urllib.request.urlopen('http://127.0.0.1:5195/',timeout=1) as r:ready=r.status==200
+             if ready:break
+            except OSError:pass
+            time.sleep(.25)
+           assert ready
+           replay('FIXED')
+           app.write_bytes(subprocess.check_output(['git','show',base+':src/App.jsx']))
+           replay('ORIGINAL')
+           app.write_bytes(fixed)
+           replay('RESTORED')
+          finally:
+           app.write_bytes(fixed);close();server.terminate()
+           try:server.wait(timeout=10)
+           except subprocess.TimeoutExpired:server.kill();server.wait()
+           log.close()
+          assert blob('src/App.jsx')==fixedBlob and blob(fixture)==fixtureBlob
+          COUNTER_ZERO_PY
+      - name: Bind actual source preserve inputs and disclose existing audits
+        shell: bash
+        run: |
+          python - <<'COUNTER_ZERO_PY'
+          """实际Git源、原README门禁、未改依赖图与新产物绑定，公开承认既有审计。"""
+          from pathlib import Path
+          import os,json,subprocess,hashlib,re,platform
+          r=Path.cwd();reports=r/'reports';source=os.environ['SOURCE_SHA'];base=os.environ['BASE_SHA']
+          def git(*args):return subprocess.check_output(['git',*args],text=True).strip()
+          assert git('rev-parse','HEAD')==source
+          paths=['README.md','src/App.jsx','tests/browser/counter-zero-decrement.mjs']
+          unchanged=['package.json','package-lock.json','src/counter-chain.js','src/wallet-session.js','src/wallet-session.test.js','contracts/Counter.sol','abis/Counter.json']
+          bindings={p:git('rev-parse',source+':'+p) for p in paths}
+          for p in paths:assert git('hash-object','--path='+p,p)==bindings[p]
+          inputs={p:git('rev-parse',base+':'+p) for p in unchanged}
+          for p in unchanged:assert git('hash-object','--path='+p,p)==inputs[p]
+          # 上游跟踪安装目录与dist，干净检查只排除这两类必然生成的平台文件。
+          assert not git('diff','--name-only','--','.',':(exclude)node_modules',':(exclude)dist')
+          wallet=(reports/'wallet.tap').read_text(encoding='utf-8')
+          counts={k:list(map(int,re.findall(r'(?m)^# '+k+r' (\d+)\s*$',wallet))) for k in ['tests','pass','fail','skipped']}
+          assert counts==dict(tests=[8],**{'pass':[8],'fail':[0],'skipped':[0]})
+          audits={}
+          for label,args in [('all',[]),('production',['--omit=dev'])]:
+           cmd=['npm.cmd' if os.name=='nt' else 'npm','audit',*args,'--json']
+           q=subprocess.run(cmd,capture_output=True,shell=os.name=='nt');assert q.returncode in [0,1]
+           d=json.loads(q.stdout);assert 'error' not in d and 'vulnerabilities' in d['metadata']
+           (reports/('audit-'+label+'.json')).write_bytes(q.stdout)
+           audits[label]=dict(commandExit=q.returncode,vulnerabilities=d['metadata']['vulnerabilities'])
+          dist={p.relative_to(r).as_posix():hashlib.sha256(p.read_bytes()).hexdigest() for p in (r/'dist').rglob('*') if p.is_file()}
+          assert 'dist/index.html' in dist and len(dist)>=3
+          assert any(b'Last read was zero. Increment or sync before decrementing.' in p.read_bytes() and b'counter-zero-help' in p.read_bytes() for p in (r/'dist').rglob('*.js'))
+          d=dict(source=source,executedCommit=git('rev-parse','HEAD'),executedTree=git('rev-parse','HEAD^{tree}'),base=base,platform=platform.system(),node=subprocess.check_output(['node','--version'],text=True).strip(),sourceBlobs=bindings,unchangedInputBlobs=inputs,prescribedCommands=['npm ci','npm run lint','node --test src/wallet-session.test.js','npm run build'],walletCounts=counts,audits=audits,cleanAuditClaimed=False,dependencyGraphChanged=False,trackedGeneratedRuntimeExcludedFromSourceDiff=True,distFileSHA256=dist,builtZeroHintVerified=True,browserExecuted=platform.system()=='Linux',realWalletOrRPCOrPayment=False)
+          (reports/'source-and-build-binding.json').write_text(json.dumps(d,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
+          print('COUNTER_ZERO_SOURCE_AND_BUILD '+json.dumps(d),flush=True)
+          COUNTER_ZERO_PY
+      - name: Save actual source and build evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: counter-zero-${{ matrix.os }}
+          path: |
+            reports/
+            dist/
+            README.md
+            src/App.jsx
+            tests/browser/counter-zero-decrement.mjs
+            package.json
+            package-lock.json
