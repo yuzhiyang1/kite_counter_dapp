@@ -196,6 +196,6 @@ jobs:
             src/counter-chain.js
             src/components/ActivityFeed.jsx
             tests/browser/activity-feed-layout.md
-            tests/browser/activity-feed-layout-contract.mjs
+            tests/browser/activity-feed-layout.mjs
             package.json
             package-lock.json
