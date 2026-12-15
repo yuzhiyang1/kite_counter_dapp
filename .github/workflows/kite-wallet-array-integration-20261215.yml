@@ -1,0 +1,139 @@
+name: Exact wallet array integration regression
+on:
+  push:
+    branches: [codex/validate-wallet-array-integration-20261215]
+permissions:
+  contents: read
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    env:
+      SOURCE_SHA: 9286361a8d4ddba8f9bfe4a1f7271a6563ee198a
+      BASE_SHA: 344d8ddb1ae5be74a7821ad2feb619304758c5b8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 9286361a8d4ddba8f9bfe4a1f7271a6563ee198a
+          persist-credentials: false
+      - name: Bind checkout and fetch original main
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "9286361a8d4ddba8f9bfe4a1f7271a6563ee198a"
+          git fetch origin 344d8ddb1ae5be74a7821ad2feb619304758c5b8 --depth=1
+          mkdir -p reports
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Ordinary locked installation
+        run: npm ci
+      - name: Original README lint
+        shell: bash
+        run: npm run lint 2>&1 | tee reports/lint.log
+      - name: Original README wallet tests
+        shell: bash
+        run: node --test src/wallet-session.test.js 2>&1 | tee reports/wallet-readme.tap
+      - name: All original source tests
+        shell: bash
+        run: node --test src/*.test.js 2>&1 | tee reports/unit.tap
+      - name: Original README production build
+        shell: bash
+        run: npm run build 2>&1 | tee reports/build.log
+      - name: Replay original candidate restored and production App
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          python - <<'KITE_ARRAY_PY'
+          from pathlib import Path
+          Path('reports/browser-wallet-array.mjs').write_text("// 仅替换扩展响应和RPC数据；实际App、钱包hook与交易提交入口均使用待测源码。\nasync (page) => {\n  page.setDefaultTimeout(5000);\n  const origin = 'http://127.0.0.1:5212';\n  const pageErrors = [];\n  page.on('pageerror', error => pageErrors.push(String(error)));\n  await page.context().route('**/*', route => {\n    const url = new URL(route.request().url());\n    if (url.origin === origin) return route.continue();\n    if (url.origin !== 'https://rpc-testnet.gokite.ai') return route.abort();\n    const reply = query => {\n      const values = {eth_chainId:'0x940',eth_blockNumber:'0x1',eth_call:'0x'+'0'.repeat(63)+'7',eth_getTransactionReceipt:null};\n      if (!Object.hasOwn(values,query.method)) throw new Error('Unexpected fixture RPC: '+query.method);\n      return {jsonrpc:'2.0',id:query.id,result:values[query.method]};\n    };\n    const payload=route.request().postDataJSON();\n    return route.fulfill({json:Array.isArray(payload)?payload.map(reply):reply(payload)});\n  });\n  await page.addInitScript(() => {\n    if (location.origin !== 'http://127.0.0.1:5212') return;\n    localStorage.clear();sessionStorage.clear();\n    const account='0x'+'a'.repeat(40);\n    window.__arrayMode='array';window.__walletArrayCalls=[];\n    const provider={on(){},removeListener(){},async request({method}) {\n      window.__walletArrayCalls.push(method);\n      if (method==='eth_requestAccounts') return [account];\n      if (method==='eth_accounts') {\n        if(window.__arrayMode==='object') return {0:account};\n        if(window.__arrayMode==='array-like') return {0:account,length:1};\n        if(window.__arrayMode==='empty') return [];\n        return [account];\n      }\n      if(method==='eth_chainId')return '0x940';\n      if(method==='eth_sendTransaction')return '0x'+'ab'.repeat(32);\n      throw new Error('Unexpected fixture wallet method: '+method);\n    }};\n    Object.defineProperty(window,'ethereum',{configurable:true,value:provider});\n  });\n  const results=[];\n  const cases=[['connection-array-control','array',false,true],['connection-object','object',false,false],\n    ['connection-array-like','array-like',false,false],['connection-empty-control','empty',false,false],\n    ['preflight-object','object',true,false],['preflight-array-control','array',true,true]];\n  for(const [name,mode,write,allowed] of cases) {\n    try {\n      await page.goto(origin);\n      await page.evaluate(value=>{window.__arrayMode=value;},write?'array':mode);\n      await page.getByRole('button',{name:'Connect wallet',exact:true}).click();\n      await page.getByRole('button',{name:'Browser wallet',exact:true}).click();\n      await page.waitForFunction(()=>Boolean(document.querySelector('.wallet-address')||document.querySelector('dialog [role=alert]')));\n      const connected=await page.locator('.wallet-address').count()===1;\n      let outcome;\n      if(write) {\n        if(!connected)throw new Error('Valid setup did not establish a wallet session');\n        await page.getByRole('button',{name:'Done',exact:true}).click();\n        await page.evaluate(value=>{window.__arrayMode=value;},mode);\n        await page.getByRole('button',{name:'+1',exact:true}).click();\n        await page.waitForFunction(()=>window.__walletArrayCalls.includes('eth_sendTransaction')||\n          [...document.querySelectorAll('main [role=alert]')].some(node=>node.textContent.includes('Wallet account or network changed')));\n        outcome=await page.evaluate(()=>({sends:window.__walletArrayCalls.filter(x=>x==='eth_sendTransaction').length,\n          denied:[...document.querySelectorAll('main [role=alert]')].some(node=>node.textContent.includes('Wallet account or network changed'))}));\n        outcome.passed=allowed?outcome.sends===1&&!outcome.denied:outcome.sends===0&&outcome.denied;\n      } else {\n        outcome={connected,passed:connected===allowed};\n        const sends=await page.evaluate(()=>window.__walletArrayCalls.filter(x=>x==='eth_sendTransaction').length);\n        outcome.passed=outcome.passed&&sends===0;\n        outcome.sends=sends;\n      }\n      results.push({name,...outcome});\n    }catch(error){results.push({name,passed:false,fixtureError:String(error)});}\n    finally{await page.goto('about:blank');}\n  }\n  return {total:results.length,passed:results.filter(x=>x.passed).length,failed:results.filter(x=>!x.passed).map(x=>x.name),\n    fixtureErrors:results.filter(x=>x.fixtureError).length,pageErrors,results,actualAppAndHookAndSubmission:true,\n    fixturesOnly:true,realWalletRPCOrPayment:false};\n}\n",encoding='utf-8')
+          """相同六个真实App场景重放候选/基线/恢复/产物；失败必须来自断言而非工具异常。"""
+          from pathlib import Path
+          import hashlib,json,os,subprocess,time,urllib.request
+          root=Path.cwd();reports=Path(os.environ.get('KITE_REPORT_DIR',root/'reports')).resolve();reports.mkdir(exist_ok=True)
+          evidence=Path(os.environ.get('KITE_EVIDENCE_DIR',reports)).resolve()
+          fixture=evidence/'browser-wallet-array.mjs'
+          fixture_bytes=fixture.read_bytes();source_path=root/'src/wallet-session.js';candidate=source_path.read_bytes()
+          base=os.environ['BASE_SHA']
+          q=subprocess.run(['git','show',base+':src/wallet-session.js'],cwd=root,capture_output=True,check=True);original=q.stdout
+          cli=['node',os.environ['NPX_CLI'],'--yes','--package','@playwright/cli@0.1.25','playwright-cli','-s=wallet-array-integration'] if os.name=='nt' else ['npx','--yes','--package','@playwright/cli@0.1.25','playwright-cli','-s=wallet-array-integration']
+          results=[]
+          for mode in ['candidate-development','baseline-development','restored-development','candidate-production']:
+           source_path.write_bytes(original if mode=='baseline-development' else candidate)
+           command=['node','node_modules/vite/bin/vite.js']+(['preview'] if mode.endswith('production') else [])+['--host','127.0.0.1','--port','5212','--strictPort']
+           log=(reports/(mode+'-vite.log')).open('wb');server=subprocess.Popen(command,cwd=root,stdout=log,stderr=subprocess.STDOUT)
+           try:
+            for _ in range(120):
+             assert server.poll() is None,'Local Vite exited'
+             try:
+              if urllib.request.urlopen('http://127.0.0.1:5212',timeout=1).status==200:break
+             except OSError:time.sleep(.25)
+            else:raise AssertionError('Local Vite did not become ready')
+            for action,args in [('open',['open','about:blank','--browser','chrome']),('run',['run-code','--filename',str(fixture)])]:
+             q=subprocess.run([*cli,*args],cwd=evidence,capture_output=True,text=True,encoding='utf-8',timeout=180)
+             (reports/(mode+'-'+action+'.log')).write_text(q.stdout+q.stderr,encoding='utf-8')
+             assert q.returncode==0 and '### Error' not in q.stdout,(q.stdout+q.stderr)[-1500:]
+            value=json.JSONDecoder().raw_decode(q.stdout.split('### Result\n',1)[1].lstrip())[0]
+            assert value['total']==6 and value['fixtureErrors']==0 and not value['pageErrors']
+            if mode=='baseline-development':assert value['passed']==3 and value['failed']==['connection-object','connection-array-like','preflight-object']
+            else:assert value['passed']==6 and not value['failed']
+            value.update(mode=mode,source=os.environ.get('SOURCE_SHA'),base=base,fixtureSHA256=hashlib.sha256(fixture_bytes).hexdigest())
+            (reports/(mode+'.json')).write_text(json.dumps(value,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
+            results.append(value)
+            print(json.dumps(dict(mode=mode,total=6,passed=value['passed'],failed=value['failed'],fixtureErrors=0)),flush=True)
+           finally:
+            q=subprocess.run([*cli,'close'],cwd=evidence,capture_output=True,timeout=30)
+            server.terminate()
+            try:server.wait(timeout=10)
+            except subprocess.TimeoutExpired:server.kill();server.wait()
+            log.close();source_path.write_bytes(candidate)
+          assert source_path.read_bytes()==candidate and fixture.read_bytes()==fixture_bytes
+          assert results[0]['results']==results[2]['results']==results[3]['results']
+          (reports/'browser-replay.json').write_text(json.dumps(dict(results=results,originalFixtureUnchanged=True,candidateRestored=True,
+           baselineAssertionFailures=3,realWalletRPCOrPayment=False),ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
+
+          KITE_ARRAY_PY
+      - name: Bind all canonical source tests and build bytes
+        shell: bash
+        run: |
+          python - <<'KITE_ARRAY_PY'
+          from pathlib import Path
+          import hashlib,json,os,re,subprocess
+          root=Path.cwd();reports=root/'reports'
+          source=os.environ['SOURCE_SHA'];base=os.environ['BASE_SHA']
+          git=lambda *args:subprocess.check_output(['git',*args]).decode().strip()
+          assert git('rev-parse','HEAD')==source
+          assert git('rev-parse','HEAD^{tree}')=='7551e77dead9187f638933774697f2a7683ef1a7'
+          assert git('diff','--name-only',base,'HEAD').splitlines()==['src/wallet-session.js']
+          expected={'eslint.config.js': '8f70b6b199bd32371c94d85df29e73848a3786eda06b6077e146cad819ad4535', 'index.html': 'd93d04412787ef2fdff93069bb1a76cf10dd61011f28cea425c61e6e76031c6c', 'package-lock.json': '26472a2fc96db134d591fd725338c4c6e61a08e06b2306a76092c208e7d0103d', 'package.json': '60277505043ed6c004ae3fd8ea4995b8757a47ed790589e7258af956052441d2', 'src/App.jsx': 'eb0ea93ec950319847355bf8166a94711ed87399339797783b0174a328570b65', 'src/assets/home_banner_bg.png': 'f12409ba933c4338903775338c5980e8914ff67a99a4efeb6744f7130eff2c2a', 'src/assets/network_logo.svg': '762675bf09c561439fe70c6b0f83df861c7dc8c3997ee771848ee4aa8b8cb61d', 'src/assets/react.svg': '35ef61ed53b323ae94a16a8ec659b3d0af3880698791133f23b084085ab1c2e5', 'src/components/ActivityFeed.jsx': 'b6878de260465e79d89c451179e40705473bd479ecd9502fde79b88a93c8ceee', 'src/components/AutoRefreshTimer.tsx': 'cea0570b0aa6258d4f39aba71197035e440e3327af06efe2e3e93928b7312a31', 'src/components/BatchIncrementModal.tsx': '3948cdc6db295717d24f8764ce94e6f7bbaaadb1d629e0579fcb72c87ede1443', 'src/components/CopyAddressTooltip.tsx': '6e78278f19104493790a53414854c38a6b8714589553b78a4c48c8ae2ca34712', 'src/components/Footer.jsx': 'b15882768fd928c725ab5da4c34834f192b164b85e788e6be50a778d53d5cbe4', 'src/components/GasBurnCalculator.tsx': '7f02a49edc90d0c87d9cce43a762ea1dce024e083ccbe40e8dca9f77f38c74a0', 'src/components/Header.jsx': '602f53bde790395a21647b4537e786a4023f97c2178ca3f069aca6952374710b', 'src/components/NetworkIndicatorBadge.tsx': '793ec87f14092b85983faaf740c8bf0cac4cb74f3a274da747b3de84ede7750d', 'src/components/NotificationToast.tsx': 'cf15f26c3c5834f611269203a3ac80557a3f63a001e42f07ce56ca4bcc37069b', 'src/components/ResetConfirmSlider.tsx': 'ab6ae97ebff4ae7ba3cb7b514b4680564924156f3ad16ec69f3a62106c05ec19', 'src/components/StepSelector.jsx': '1f26bb15346851535c1d1f657e0438f5c50293564a0c4c7d8560e38ed3203296', 'src/components/ThemeToggle.tsx': 'faa34b8ac04d4e1a23e4a263d751a62a5ef350714b0dd21454cedb809ec958f0', 'src/components/TransactionReceiptCard.tsx': '993fb74c972f91fb2565d1d2cd86d1bc5b64e72f2a85a37f080b7df0fbe72ca1', 'src/components/WalletDialog.jsx': '53c42da5762363bce33e818959b035a0584c23a53b0592910909f041741e5f3d', 'src/components/counter/CounterAuditTrailModal.tsx': 'c3eb1abfe3372afe6239dd6c5bfd870f8559d17a1df5657fc9eea3e1ac1449d8', 'src/components/counter/SessionExpiryCountdown.tsx': '6afe70b406e2c7781d0340bf9975d7ef83c5efd8b358181329d36dfdc903bfc0', 'src/components/wallet-dialog.css': '0c5a0c3beaac5f1dacae6e3717c40d08a3d93f184e6860946b88fd579d24cabb', 'src/counter-chain.js': 'e0c1518e7986162b7b9c1697b72195a02ff8e213d0b7acd9231e6619f82c0c02', 'src/counter-chain.test.js': 'a5c100128dfaf9cc8861ac4a724f88708c3db8bcb9a60ae42f732d2fe9211251', 'src/counter-receipt-binding.test.js': 'd90593f5f1216a9bd2cb8b4604a82db8bad74bb7dc23eab69bc67c543126a714', 'src/counter-submission-uncertainty.test.js': '1dff10e5c81ec0fb735299ad8fe30d41a054d1f66f461e280ab1794adfe09939', 'src/dependency-transport.test.js': '3f786ad8eff72acf64215800b4756d2390a8bdadbd1922f10d0b994a68eb5f26', 'src/hooks/useBatchCounterSimulation.ts': 'b0f4eb7e7a3cfef741d43c08eba9ffdb637b5208e3b1973fa12a28bfdff272d6', 'src/hooks/useModalSubmission.ts': '6cfa4aa1a89bf81903f7ebbd86cdea0bba7900d1c198f368d4a6b5ca6b35f0bc', 'src/hooks/useNetworkHealthIndicator.ts': '0fb85d886773ed347e8fef2a4aa6525ebc40c9f9d81ddd79f127116d7a059bf3', 'src/hooks/useWalletSession.ts': '36f73049c22727c793619d664d7f522e38caf221308239b290c1fef79621c65d', 'src/index.css': 'ef0e8576787d2d86cd29386210c56e0e151a39858756f695d61795370147017a', 'src/kite-network.js': 'ebd8501c538f46622d219a11d8909fc9bf8e4abb9e926bb9f2501f72a548cafc', 'src/kite-network.test.js': 'edd71bab59bf8db1e4bc1b1b9a901f23dd33fb6d74771c26d0ddbe7193101bcb', 'src/main.jsx': '4b4b864dbe45253425d0c925337180ec07e204295179f80f59551216f466f618', 'src/modules/active_telemetry_20261111_144632.ts': '9b61d3dd66386157a7549f69ef8dcd53e19d61855cabe76359d1c0e591ae20b7', 'src/modules/active_telemetry_20261116_162830.ts': '7fd946a886ad45d71a85046539b2bd6ae5707dd73cc0fcc5c6b6604acd6cad84', 'src/modules/active_telemetry_20261118_200848.ts': '01450c0fb8a1c9bdb56a44fddcfdd854bc3db73f8f7729c1db38a23ecd649fa2', 'src/modules/active_telemetry_20261118_200955.ts': '13302bfbe40a29487969b082655087ba414b3f4f3ee760c1586bfef15dc3960a', 'src/modules/active_telemetry_20261120_103725.ts': 'ec4c0db9043e71585018733e001c3214ab48c2e7440886d12f792699c0dc1da2', 'src/modules/active_telemetry_20261120_104046.ts': 'f643d20f9e03721ef9a8ab43535f2d87d745cb870150902503ed2ee7916349ad', 'src/modules/active_telemetry_20261121_015309.ts': '76c4ff366c753f0e50bea978fc7201b1b0c0a0cb5161d4b1fc3114f57b6cc718', 'src/modules/active_telemetry_20261121_144059.ts': 'e4cee6cf2f9dfb012f0db946e1bb4cf9eee16cb4356c869eb8746a917dc6e1f3', 'src/modules/active_telemetry_20261121_145055.ts': '417537a01e4a62108623edd79b24183994fe40b7fe8cecbbb2306b196837f47a', 'src/modules/active_telemetry_20261122_170545.ts': 'a39d9a34e28613317b436c4aa3d4cb800dac36f53c761134161b30489b6c76e8', 'src/modules/active_telemetry_20261123_102333.ts': 'ae39347bd502932ca79f57c4074d3e66c7ee78eb17236d7d672752b5a20fa72e', 'src/modules/active_telemetry_20261123_102659.ts': '63625a0c701f5b7af6b6d9bada3c6a40e1d7a13965b8eea352505c079a9a5b65', 'src/modules/active_telemetry_20261123_104428.ts': '985860d73de06916a4a326371ced747c2aad15de700b3e4f20affa687ef879ed', 'src/modules/active_telemetry_20261123_104802.ts': 'aedec2b9ea6f30290c05036b52dcdebfa946825a98aaf82b6fc4572e37b1b342', 'src/modules/active_telemetry_20261124_144956.ts': '08f996ed7ee4c6da0c3e9515b39ddb659e33c66a904bbc0306864413b2119a4e', 'src/modules/active_telemetry_20261124_145330.ts': 'c38a0ae01c150864189d647ec80aa4e9ef8bd80b6a81f5e0c63478a463a0a0e7', 'src/modules/active_telemetry_20261125_103520.ts': 'f3608a864fcb12ac328db57aa79ceba909716f9c2e16fd9d45ac90b0f61bbac3', 'src/modules/active_telemetry_20261125_104218.ts': '6ef5e13317f3a7d05f02a1008f204d7e965764d9cdb44f79b89b09cca01c5471', 'src/modules/active_telemetry_20261125_105302.ts': '22216f80b64981767cd74f368a983c0ae20f65f71bb8b1ad963ed743a58b2dd1', 'src/modules/active_telemetry_20261125_143441.ts': 'a81e6efa8e338b35e1b9c93fe0956a8aa730cb9981b9b1b27e9636289edbc73c', 'src/modules/active_telemetry_20261126_105051.ts': 'c6e01120bcce0c698d91ecdea65b6267a26896f8e8b84fece93d8ab8f4f76d0f', 'src/modules/active_telemetry_20261126_110131.ts': '9328688c395bb46254f193207c0520fb9cdb5a67ea11cdd96365e839a61474dc', 'src/modules/active_telemetry_20261127_104158.ts': 'b14404c81ecd66f29ef0a2f77dbeeec608c0fc563d7b77e349e560dff56b1abe', 'src/modules/active_telemetry_20261127_104912.ts': '542c4e020a5984b51bd752858e6dffedbb85bc06b0c31adb983b00b256a8f3f1', 'src/modules/active_telemetry_20261130_172006.ts': '807de53681c7887b8bb14f6268fabf6000a37dc494c97aebb77fd498acebe231', 'src/modules/active_telemetry_20261130_172342.ts': '457ecba112521527f4299a82a0d19d99380c7bf043738f4f4ce5613eecd85a05', 'src/modules/active_telemetry_20261130_172721.ts': '8e098dddce6d9dbf01ac05b8eb29bd852362af45fedadc49e3398a6aa9a5044f', 'src/receipt-close.test.js': '1ea07d1434aecb725476d2ec5b154ca4cbc472159040e59effd73dde2fb8a2af', 'src/use-wallet.js': 'd61cf5fe83d2280fa1ba37fab95a36cb205afe3193639e83cf286f41ee7dcfce', 'src/utils/audioFeedback.test.js': '998526b80280c540dee68665bffc4a5628934c75b39cfbff91514bf301bce683', 'src/utils/audioFeedback.ts': 'aaa18055d830b3b22fcdfdf82dffd0366e37c2f1ca14bcc84e6cb80b321827fb', 'src/utils/gasEstimatorHelper.test.js': 'd8bd55ca8fe02c1b6d2bd341e2a90639862b3d02a07576dc76cd3e8ab321cc99', 'src/utils/gasEstimatorHelper.ts': 'b23d938da2a78b52bab3e8260c2f8d915460ffeba6d3aec2a29cf248a89d884c', 'src/wallet-cancel.test.js': 'ff443d390017084e6cf629a7f3b3aa68a8fbc2315e0f7235c378c1b8dcae6a03', 'src/wallet-session-rpc.test.js': '57e77908ca9c1139562b36ef424057ca45b4ce40ce9ad8754becad5734494911', 'src/wallet-session.js': 'f50abd3e77e00509776f180fb30332aa35e486580da698b4eb82ba7cfb23ad9b', 'src/wallet-session.test.js': 'd48791514ef93ba723940f6290076dac8a0682864360adc88197f86a72b09e12', 'tests/browser/batch-numbers-fixture.html': '7704dfaae4602a2807dba8c272c47447c8901089a1554c5aba1014f5b2916039', 'tests/browser/batch-numbers-fixture.jsx': '471f5b909a39f01aa7877ce15531c258dff634d5e2aa55a668a9a7a177b5fabe', 'tests/browser/batch-numbers.mjs': '4360f550f9c850a5cf17996cb13ad8e81e80a1c8d4d280751bdf0925c4ff10b7', 'tests/browser/clipboard-result-fixture.html': '9ad3a0153240728f2fdd6e6a5db7d0ac342bfedf0e0f01a2387a877ef9dbac77', 'tests/browser/clipboard-result-fixture.jsx': '0da7818b222437c2e7cf80b833335ba8dc75c330ab28b90391e2852071e26915', 'tests/browser/clipboard-result.mjs': '994caa6024fa3b82b862d26df9f0ed2b4b57bbbb0b779060e07be849d0f5a4eb', 'tests/browser/counter-submission-uncertainty.mjs': 'c417316b049bc37cd97ff1b3a1049a06d68a583e9c0d68c4390d7b3e45d31767', 'tests/browser/modal-submissions-fixture.html': '09a8c56b680a4501b69ad4d7c0cbbaffe03162931d7b505189ee4fd6c980b47f', 'tests/browser/modal-submissions-fixture.jsx': 'bf6476caf6c33b407eac3ffed38e046671de638ce7493a510a78f1e737258c34', 'tests/browser/modal-submissions.mjs': 'f04f81390587ca5fa07d9446ce914687a8dbc0074346cf8c4359f906efea89cd', 'tests/browser/network-badge-fixture.html': 'bf3074ad14612ce51ac9997be977e65f68d35cd3c5f77d2bd1dca03719bb6b7b', 'tests/browser/network-badge-fixture.jsx': 'f705d60b48d9ef0106699bf776e26b7626003b44324831cb45db029ea4a23d52', 'tests/browser/network-badge.mjs': '86e96a8abde55c48bcfbe9efa2108d7192bf1d0c475602947e4d37f6e89cdc6e', 'tests/browser/network-health-fixture.html': '4a98137599097cd474ce4fb2a6bd369f301b44394b2286b83a1ac629cc46e7bc', 'tests/browser/network-health-fixture.jsx': '046782c738fa1c235189d0fc87efa7b9ab042bdffd243c5be25a5f91b79b063a', 'tests/browser/network-health.mjs': '9904373059fbb7b383cf23b8916e88f30dcfd641b490950397e8fb2a4f924834', 'tests/browser/refresh-timer-fixture.html': 'ca86c8a65d32abd84b9549c48422007b653dcd44d7b104c4f91bf1fa0402c5a2', 'tests/browser/refresh-timer-fixture.jsx': 'aaa64ff6e99ffc1d670a68ecb8bbd77c6206a4d6cbdcd922019869fc4d0d0229', 'tests/browser/refresh-timer.mjs': 'abc9f9fe2655f963b8a7efc13ac56d3c6e0f6c970200bf5080689052847d9ba9', 'tests/browser/session-expiry-fixture.html': '2ca17be2715551c16d2eba545dc6b56291312aaca8818cf3574a51b3e9d28e99', 'tests/browser/session-expiry-fixture.jsx': '2f0294b1172a4119ae1f45939980fcee2e32b9eadbc659b105ddffb68f57699f', 'tests/browser/session-expiry.mjs': '0b904ec96b55baffc51e83d9a79d5c03c19d6aba140a4ebe906fada31cbb0436', 'tests/browser/theme-sync-fixture.html': '5169949be6e0b825d6bd2914eff294c0739e71b3d868278bdf470cb010714a5f', 'tests/browser/theme-sync-fixture.jsx': '806869bb3fed2769574c35b9144944e13c940e44d6d334f7963d538ebf5a2863', 'tests/browser/theme-sync.mjs': '15ad2081eb174bf3cdb88aff9f6b8105fe51b8123649a98d50c59cb9be080517', 'tests/browser/wallet-cache-fixture.html': 'f4ef10a0cb9f59329dd97e7ef978b30288ac42abda4c4288b129f9dcbf4c5ca8', 'tests/browser/wallet-cache-fixture.jsx': '5dfa495236743e22b5a54aba22227d14f228aa7a9291225b1a818b067645b3c5', 'tests/browser/wallet-cache.mjs': '39f7ad5aa4c4547fbb82666562d8d4390c6a6d45d252dade694444a3f2395c32', 'tests/browser/wallet-copy-fixture.html': '02188042b31b1e470a00e3b7922a384408440d6df5441e4e2b5af970d98c73d3', 'tests/browser/wallet-copy-fixture.jsx': 'd8d3bedfa51749b79dfdbcba7c1c8afe46e1ed4aa2183020aab7e98f22d6778c', 'tests/browser/wallet-copy.mjs': 'b8201661dcd057d9c65f41b9202de2fc634a167dd58de2b2dd97f368645987da', 'vite.config.js': 'f4c9083ffb122f45df243b7a0210166b3377bf0eddd157aa2669e6ee864a4038'}
+          actual={p:hashlib.sha256((root/p).read_bytes().replace(b'\r\n',b'\n')).hexdigest() for p in expected}
+          assert actual==expected
+          for name,count in [('wallet-readme',17),('unit',62)]:
+           text=(reports/(name+'.tap')).read_text(encoding='utf-8')
+           assert re.findall(r'(?m)^# tests (\d+)\s*$',text)==[str(count)]
+           assert re.findall(r'(?m)^# pass (\d+)\s*$',text)==[str(count)]
+           assert re.findall(r'(?m)^# fail (\d+)\s*$',text)==['0']
+           assert re.findall(r'(?m)^# skipped (\d+)\s*$',text)==['0']
+          build={str(p.relative_to(root/'dist')).replace('\\','/'):hashlib.sha256(p.read_bytes()).hexdigest() for p in (root/'dist').rglob('*') if p.is_file()}
+          value=dict(source=source,base=base,tree=git('rev-parse','HEAD^{tree}'),canonicalInputs=actual,build=build,
+           originalTestsAndAssertionsUnchanged=True,productPaths=['src/wallet-session.js'],realWalletRPCOrPayment=False)
+          (reports/'source-binding.json').write_text(json.dumps(value,indent=2)+'\n',encoding='utf-8')
+          print(json.dumps(dict(source=source,tree=value['tree'],canonicalInputs=len(actual),unitPassed=62,readmeWalletPassed=17,buildFiles=len(build))))
+
+          KITE_ARRAY_PY
+      - name: Save source and build evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wallet-array-${{ matrix.os }}
+          path: |
+            reports/
+            dist/
+            src/wallet-session.js
+            src/*.test.js
+            package.json
+            package-lock.json
